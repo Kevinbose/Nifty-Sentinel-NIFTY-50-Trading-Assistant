@@ -1,0 +1,185 @@
+"""The daemon's jobs. Each is idempotent for its date and can be run alone:
+
+    .venv/Scripts/python -m src.ops.daemon job <morning|kit|stream|close|eod|nightly|weekly> [--date D]
+
+Network/broker access happens only inside `stream` (SmartAPI market data, read-only) and
+`nightly` (public downloads + SmartAPI candles). No job places orders.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+
+from ..common.config import PATHS, load_yaml
+from ..notify import get_notifier
+from .calendar import IST
+from .state import OPS
+
+log = logging.getLogger("jobs")
+PY = sys.executable
+SETTLE_S = 3          # wait this long after a 5-min bar ends before scoring it (late stock bars)
+
+
+def ops_cfg() -> dict:
+    return load_yaml("ops.yaml")
+
+
+def day_dir(d: date, base: Path | None = None) -> Path:
+    p = (base or PATHS.live) / str(d)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+# ------------------------------------------------------------------ morning / kit
+def morning(d: date, notifier=None, base: Path | None = None) -> str:
+    from ..reports.premarket import build_kit, save_kit
+    kit = build_kit(d)
+    if base is None:
+        save_kit(kit)
+    else:
+        out = day_dir(d, base)
+        (out / "kit.md").write_text(kit["text"], encoding="utf-8")
+    return "built" + (" (stale context)" if kit["stale_context"] else "")
+
+
+def kit(d: date, notifier=None, base: Path | None = None) -> str:
+    f = day_dir(d, base) / "kit.md"
+    if not f.exists():
+        morning(d, notifier, base)
+    notifier = notifier or get_notifier()
+    mid = notifier.send("kit", f.read_text(encoding="utf-8"), "INFO", dedup_key=f"kit:{d}")
+    return "sent" if mid else "duplicate"
+
+
+# ------------------------------------------------------------------ live stream
+def stream(d: date, notifier=None, base: Path | None = None) -> str:
+    """SmartAPI live feed -> IndexSession. Returns after the configured stop time."""
+    from ..live.smartapi_feed import stream as ws_stream
+    from .live_index import IndexSession, needed_symbols
+    notifier = notifier or get_notifier()
+    out = day_dir(d, base)
+    sess = IndexSession(d, notifier)
+    hb = out / "heartbeat.json"
+
+    def keep(df: pd.DataFrame) -> None:
+        if df is not None and len(df):
+            f = out / "bars_5m.csv"
+            df.to_csv(f, mode="a", header=not f.exists(), index=False)
+
+    def on_bars(intraday: pd.DataFrame, hourly: pd.DataFrame) -> None:
+        keep(intraday)
+        sess.on_bars(intraday, process=False)        # scored by on_health once the slot settles
+
+    def score(now) -> None:
+        try:
+            n0 = len(sess.seen_bars)
+            sess.process_ready(pd.Timestamp(now) - pd.Timedelta(seconds=SETTLE_S))
+            if len(sess.seen_bars) > n0:
+                sess.close(out)              # keep the day's files current (crash-safe)
+        except Exception:                    # never let one bad bar kill the feed
+            log.exception("scoring failed")
+            notifier.send("error", "⚠️ Signal engine error on a bar (feed continues). Check the log.",
+                          "WARN", dedup_key=f"engine_err:{d}", audience="admin")
+
+    def on_health(h: dict) -> None:
+        h = {**h, "pid": __import__("os").getpid(), "written": pd.Timestamp.now(tz=IST).to_pydatetime().isoformat()}
+        tmp = hb.with_suffix(".tmp")
+        tmp.write_text(json.dumps(h, default=str))
+        tmp.replace(hb)
+        score(pd.Timestamp.now(tz=IST))
+
+    ws_stream(on_bars, symbols=needed_symbols(), stop_at=ops_cfg()["schedule"]["stream_stop"], on_health=on_health)
+    score(pd.Timestamp.now(tz=IST) + pd.Timedelta(hours=1))       # anything left after the close
+    sess.close(out)
+    return f"{len(sess.seen_bars)} bars, {len(sess.sent_signals)} signals"
+
+
+# ------------------------------------------------------------------ close / eod
+def load_saved_bars(f: Path) -> pd.DataFrame:
+    b = pd.read_csv(f)
+    for c in ("bar_start", "bar_end", "available_at"):
+        if c in b:
+            b[c] = pd.to_datetime(b[c], utc=True).dt.tz_convert(IST)
+    b["date"] = pd.to_datetime(b["date"]) if "date" in b else b["bar_start"].dt.tz_localize(None).dt.normalize()
+    return b
+
+
+def close(d: date, notifier=None, base: Path | None = None) -> str:
+    """Make sure today's files exist. If the stream died, rebuild the day from the saved bars
+    (silently: the rebuild uses a dry notifier, so nothing is re-sent)."""
+    out = day_dir(d, base)
+    if (out / "track_n_today.parquet").exists() and (out / "journal.json").exists():
+        msg = "ok"
+    else:
+        f = out / "bars_5m.csv"
+        if not f.exists():
+            return "no bars today"
+        from ..notify.notifier import DryRunNotifier
+        from .live_index import IndexSession
+        b = load_saved_bars(f)
+        s = IndexSession(d, DryRunNotifier(base=out / "rebuild"))
+        for _, g in b.sort_values("bar_start").groupby("bar_start"):
+            s.on_bars(g)
+        s.close(out)
+        msg = "rebuilt from saved bars"
+    f = out / "bars_5m.csv"
+    if f.exists():
+        load_saved_bars(f).to_parquet(out / "bars_5m.parquet", index=False)
+    return msg
+
+
+def eod(d: date, notifier=None, base: Path | None = None) -> str:
+    from ..reports.eod import build_eod, save
+    out = day_dir(d, base)
+    if not (out / "track_n_today.parquet").exists():
+        return "skipped: no session files"
+    rep = build_eod(out)
+    save(rep, out, None if base is None else base / "_ops")     # replays keep their own journal
+    notifier = notifier or get_notifier()
+    notifier.send("eod", rep["text"], "INFO", dedup_key=f"eod:{d}")
+    return f"{len(rep['signals'])} signals reported"
+
+
+# ------------------------------------------------------------------ nightly / weekly
+def _run(args: list[str], timeout_min: float) -> None:
+    log.info(">>> %s", " ".join(args))
+    subprocess.run([PY, *args], check=True, timeout=timeout_min * 60)
+
+
+def nightly(d: date, notifier=None, base: Path | None = None) -> str:
+    t = ops_cfg()["timeouts_min"]["nightly"]
+    _run(["-m", "src.run_all", "--evening", "--index"], t)
+    return "data refreshed"
+
+
+def weekly(d: date, notifier=None, base: Path | None = None) -> str:
+    """Re-run the rules study and the model gates on the latest data. A model is only ever
+    'promoted' (alerts lose the PAPER tag) when the gates say GO; every run is logged."""
+    t = ops_cfg()["timeouts_min"]["weekly"]
+    gp = PATHS.reports.parent / "models" / "index" / "gate_status.json"
+    before = json.loads(gp.read_text())["status"] if gp.exists() else "NONE"
+    _run(["-m", "src.model.index_study"], t)
+    _run(["-m", "src.model.index_train"], t)
+    after = json.loads(gp.read_text())["status"]
+    with open(OPS / "promotions.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": pd.Timestamp.now(tz=IST).to_pydatetime().isoformat(), "before": before, "after": after}) + "\n")
+    from ..reports.weekly import build_weekly
+    from ..reports.weekly import save as save_weekly
+    notifier = notifier or get_notifier()
+    rep = build_weekly(pd.Timestamp(d))
+    save_weekly(rep)
+    notifier.send("weekly_scorecard", rep["text"], "INFO", dedup_key=f"weeklyscore:{d}")
+    notifier.send("weekly", f"🗓 Weekly model check: {after} (was {before}). "
+                  + ("Alerts stay PAPER." if after == "NO_GO" else "Status changed: review reports/index_model_report.md."),
+                  "WARN" if after != before else "INFO", dedup_key=f"weekly:{d}", audience="admin")
+    return after
+
+
+JOBS = {"morning": morning, "kit": kit, "stream": stream, "close": close, "eod": eod, "nightly": nightly,
+        "weekly": weekly}

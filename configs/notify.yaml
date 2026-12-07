@@ -1,0 +1,18 @@
+# Telegram notification policy (src/notify). Times are IST.
+rate_limit: {max_messages: 20, window_min: 10}   # non-critical messages over this go into the digest
+quiet_hours: {start: "21:30", end: "07:30"}      # only CRITICAL is delivered in this window
+digest_every_min: 30                              # INFO messages are batched into one silent message
+# De-duplication window per message type, in minutes, for the same dedup_key.
+# 0 = once per day for that key (e.g. each signal is announced exactly once).
+cooldown_min:
+  default: 15
+  signal: 0
+  trade_update: 0
+  level_break: 0
+  sharp_move: 15
+  vix_spike: 30
+  gap: 0
+  feed_down: 10
+  kit: 0
+  eod: 0
+http: {timeout_s: 15, retries: 3}

@@ -1,0 +1,4 @@
+# Known market events shown in the morning kit (add them as they are announced).
+# Example:
+#   - {date: "2027-02-01", name: "Union Budget", impact: high}
+events: []

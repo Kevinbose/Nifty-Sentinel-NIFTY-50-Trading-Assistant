@@ -1,0 +1,54 @@
+# Feature-engineering parameters. Track B reads `intraday.interval`, so swapping in
+# 3-5 years of paid 5m/1m data needs no code change: drop files into data/raw/<source>/<interval>/.
+
+daily:                       # Group 1
+  return_horizons: [1, 3, 5, 10, 21, 63]
+  vol_windows: [10, 20]
+  atr_window: 14
+  ema_windows: [20, 50, 200]
+  high_52w_window: 252
+  beta_window: 60
+  alpha_window: 20
+  vol_of_vol_window: 20
+
+breadth:                     # Group 2a
+  sma_windows: [20, 50]
+  mcclellan_fast: 19
+  mcclellan_slow: 39
+
+delivery:                    # Group 2b
+  z_window: 20
+  accumulation_return_band: 0.005   # "flat" day if |ret| below this
+
+fno:                         # Group 3
+  pcr_change_lags: [1, 5]
+  futures_buckets: [near, next, far]
+
+macro:                       # Group 4
+  vol_shock_window: 20
+  corr_window: 20
+
+hourly:                      # Group 5
+  rsi_window: 14
+  atr_window: 14
+  tod_volume_lookback_days: 20
+  efficiency_ratio_bars: 7
+
+intraday:                    # Group 6 (Track B)
+  interval: 5m               # 5m or 1m; anything consistent with source bars
+  source: yahoo              # data/raw/<source>/<interval>/
+  orb_minutes: [15, 30]
+  vwap_slope_bars: 3
+  flow_window_bars: 6
+  tod_volume_lookback_days: 20
+
+levels:                      # Group 7: support/resistance, pivots, Fibonacci, EMA50 (Track A, used by B)
+  swing_k: 3                 # fractal: high is a swing if highest of k bars each side; confirmed k days later
+  swing_lookback: 60
+  zone_atr_mult: 0.5         # swings within 0.5*ATR of a level count as touches ("base strength")
+  fib_ratios: [0.236, 0.382, 0.5, 0.618, 0.786]
+  fib_lookbacks: [20, 60]
+
+normalization:               # applied by validation audit to non-stationary features
+  rolling_window: 252
+  winsor_quantiles: [0.01, 0.99]

@@ -1,0 +1,29 @@
+# Live monitoring thresholds (src/ops/monitors.py). Daemon schedule is added with src/ops/daemon.py.
+monitors:
+  sharp_move_atr: 0.40        # one 5-min bar moving >= 0.40 x daily ATR
+  move_from_open_atr: [1.0, 1.5]   # alert once each time the day's move crosses these multiples of ATR
+  vix_bar_pct: 0.04           # VIX up >= 4% in one 5-min bar
+  vix_open_pct: 0.10          # VIX up >= 10% since the open
+  level_buffer_atr: 0.05      # a level counts as broken when the close is this far beyond it
+  gap_atr: 0.50               # opening gap >= 0.5 x ATR
+  min_constituents: 40        # fewer stocks than this in a bar -> breadth numbers unreliable (admin)
+  stale_feed_s: 90            # no tick for this long in market hours -> admin alert
+  key_levels: [prev_high, prev_low, prev_close, cpr_tc, cpr_bc, r1, s1, r2, s2, cam_h3, cam_l3,
+               5d_high, 5d_low, call_wall, put_wall]
+
+# Daemon schedule (IST, trading days only except weekly). `python -m src.ops.daemon run`
+schedule:
+  morning: "08:15"           # build the morning kit (data from last night's update)
+  kit: "09:05"               # send it
+  stream: "09:05"            # live feed + signals until stream_stop
+  stream_stop: "15:31"
+  close: "15:35"             # save the day (rebuilds from saved bars if the stream died)
+  eod: "15:45"               # end-of-day report
+  nightly: "18:45"           # downloads + clean + features (retries until nightly_until)
+  nightly_until: "21:30"
+  weekly: {weekday: 5, time: "10:00"}    # Saturday: re-run index study + model gates
+timeouts_min: {morning: 20, kit: 5, close: 15, eod: 10, nightly: 120, weekly: 180}
+supervisor:
+  heartbeat_max_age_s: 60    # no heartbeat for this long in market hours -> alert you + restart stream
+  max_stream_restarts: 5
+  nightly_retry_min: 30

@@ -1,0 +1,43 @@
+# Plain-English text for signal cards. Fixed templates only (no AI-written text).
+rules:
+  orb15: "Broke out of the first 15-minute range ({orb15_low:,.0f}–{orb15_high:,.0f})"
+  orb30: "Broke out of the first 30-minute range ({orb30_low:,.0f}–{orb30_high:,.0f})"
+  vwap_pb: "Pulled back to the day's average price (VWAP {vwap:,.0f}) and bounced in the trend direction"
+  lvl_bo: "Closed beyond a key level from the previous days (high/low/swing level)"
+  lvl_rej: "Touched a key level and was pushed back (long wick)"
+  gap_go: "Opened with a gap and kept going in the gap direction"
+  gap_fade: "Opened with a gap that is starting to fill back toward yesterday's close"
+  open_drive: "Strong one-way move straight from the open"
+rule_names:
+  orb15: "15-min range breakout"
+  orb30: "30-min range breakout"
+  vwap_pb: "VWAP pullback"
+  lvl_bo: "Level breakout"
+  lvl_rej: "Level rejection"
+  gap_go: "Gap and go"
+  gap_fade: "Gap fill"
+  open_drive: "Opening drive"
+# Context facts. `bull` text is used when value >= hi, `bear` when value <= lo.
+# A fact "supports" a long when bull, a short when bear. fmt: pct (x100), pts, num.
+context:
+  - {feature: nx_above_vwap_pct, hi: 0.65, lo: 0.35, fmt: pct,
+     bull: "{v} of Nifty stocks trade above their own average price (broad buying)",
+     bear: "Only {v} of Nifty stocks trade above their own average price (broad selling)"}
+  - {feature: nx_heavy_ret, hi: 0.004, lo: -0.004, fmt: pct,
+     bull: "Top-10 heavyweights are up {v} since the open",
+     bear: "Top-10 heavyweights are down {v} since the open"}
+  - {feature: nx_bnf_rel, hi: 0.002, lo: -0.002, fmt: pct,
+     bull: "BankNifty is stronger than Nifty today ({v} better)",
+     bear: "BankNifty is weaker than Nifty today ({v} worse)"}
+  - {feature: nx_vix_ret_open, hi: 0.05, lo: -0.04, fmt: pct, invert: true,
+     bull: "VIX is falling ({v} since open): calmer market",
+     bear: "VIX is rising ({v} since open): nervous market"}
+  - {feature: ctx_dist_ema20, hi: 0.01, lo: -0.01, fmt: pct,
+     bull: "Nifty is in an uptrend ({v} above its 20-day average)",
+     bear: "Nifty is in a downtrend ({v} below its 20-day average)"}
+  - {feature: ctx_us_overnight_mean, hi: 0.005, lo: -0.005, fmt: pct,
+     bull: "US markets were up overnight ({v})",
+     bear: "US markets were down overnight ({v})"}
+  - {feature: ret_since_open, hi: 0.004, lo: -0.004, fmt: pct,
+     bull: "Nifty is up {v} since the open",
+     bear: "Nifty is down {v} since the open"}

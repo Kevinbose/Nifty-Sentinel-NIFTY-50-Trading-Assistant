@@ -1,0 +1,196 @@
+# Phases 5-9: primary strategies -> triple-barrier labels -> costs -> backtest -> meta-model.
+# Every threshold lives here. Times are IST. Distances in "ATR" = previous session's daily ATR14
+# (`atr_d` in Track B, adjusted price scale). Nothing in src/ hard-codes these numbers.
+
+data:
+  interval: 5m                     # reads data/features/track_b_<interval>/year=*/
+  prototype_min_days: 250          # fewer trading days than this -> PROTOTYPE warnings in reports
+  sector_column: industry          # data/meta/nifty50_list.csv column used as sector_id
+
+# ------------------------------------------------------------------ Phase 5: primary strategies
+# High recall on purpose: the meta-model filters; filters below are only sanity gates.
+stops:                             # applied to every strategy's structural stop
+  min_atr: 0.10                    # widen stops tighter than this (costs would dominate)
+  max_atr: 0.75                    # tighten stops wider than this (caps per-trade risk)
+
+strategies:
+  orb15:
+    type: orb
+    enabled: true
+    minutes: 15
+    sides: [long, short]
+    entry_window: ["09:30", "11:30"]   # signal bar must END inside this window
+    max_per_day: 1                     # per (symbol, date, strategy, side)
+    filters:
+      vwap_align: true                 # long only above session VWAP, short only below
+      max_width_atr: 1.0               # skip very wide opening ranges (EDA: wide ORBs hit 16%)
+      min_rel_volume: null             # e.g. 1.2; null = off (kept as a model feature)
+    stop:
+      mode: opposite                   # opposite | mid | atr
+      atr_mult: 0.5                    # used when mode == atr
+      buffer_atr: 0.0
+  orb30:
+    type: orb
+    enabled: true
+    minutes: 30
+    sides: [long, short]
+    entry_window: ["09:45", "11:30"]
+    max_per_day: 1
+    filters: {vwap_align: true, max_width_atr: 1.0, min_rel_volume: null}
+    stop: {mode: opposite, atr_mult: 0.5, buffer_atr: 0.0}
+  vwap_pb:
+    type: vwap_pullback
+    enabled: true
+    sides: [long, short]
+    entry_window: ["09:50", "14:30"]
+    max_per_day: 1
+    cooldown_bars: 6
+    trend_bars: 6                      # look-back for "was trending on the right side of VWAP"
+    trend_min_bars: 4                  # ... at least this many of them closed on that side
+    min_vwap_slope: 0.0                # long: vwap_slope > this; short: < -this
+    touch_tol_atr: 0.10                # bar low (long) came within this of VWAP
+    min_clv: 0.6                       # confirmation candle closes in its top 40% (long)
+    min_vol_tod_ratio: 1.0             # bar volume >= same-slot average
+    swing_bars: 6                      # stop = lowest low of the last N bars (long) ...
+    stop_buffer_atr: 0.05              # ... minus this buffer
+    daily_trend_gate: false            # true = also require ctx_dist_ema50 on the trade's side
+  lvl_bo:
+    type: breakout_volume
+    enabled: true
+    sides: [long, short]
+    entry_window: ["09:30", "14:30"]
+    max_per_day: 1
+    # level name -> (long trigger column, short trigger column) are i_d_<level>_atr in Track B
+    levels:
+      long: [prev_high, 2d_high, 5d_high, swing_res, fib60_618]
+      short: [prev_low, 2d_low, 5d_low, swing_sup, fib60_382]
+    min_swing_touches: 2               # swing_res / swing_sup only count as a "base" with >= 2 touches
+    min_vol_tod_ratio: 1.5             # time-of-day volume spike
+    max_extension_atr: 0.30            # close may be at most this far beyond the level (no chasing)
+    stop_buffer_atr: 0.10              # stop = level -/+ buffer (structural: back inside the base)
+
+# ------------------------------------------------------------------ Phase 6: triple barrier
+barriers:
+  tp_mode: rr                      # rr: target = rr * (entry - stop);  atr: tp_atr_mult * ATR
+  rr: 1.5
+  tp_atr_mult: 1.0
+  vertical: "15:10"                # flat by the close of the bar ending 15:10 (before 15:15 anomaly bars)
+  entry_cutoff: "14:55"            # entry bar must start before this (>= 3 bars to the vertical)
+  same_bar_rule: stop_first        # both barriers inside one bar -> stop (worst case)
+
+labels:
+  reference_notional: 100000       # Rs per trade used to compute net returns for labels
+  min_net_return: 0.0              # y = 1 iff net return after all costs > this
+
+# ------------------------------------------------------------------ Phase 7: costs & backtest
+costs:
+  broker: zerodha
+  rounding: calculator             # calculator = Zerodha calculator (STT/stamp to Rs1, rest 2dp); exact = no rounding
+  brokers:                         # brokerage per executed order (each leg)
+    zerodha:   {pct: 0.0003, cap: 20.0, floor: 0.0}    # zerodha.com/charges (verified 2026-12-07)
+    angel_one: {pct: 0.0010, cap: 20.0, floor: 5.0}    # angelone.in/exchange-transaction-charges (verified 2026-12-07)
+  statutory:                       # NSE equity intraday
+    stt_sell: 0.00025
+    exchange_txn: 0.0000297        # NSE 0.00297%, both legs
+    ipft: 0.000001                 # NSE IPFT Rs10/crore, both legs (charges page shows txn+IPFT = 0.00307%)
+    sebi: 0.000001                 # Rs10 / crore, both legs
+    stamp_buy: 0.00003
+    gst: 0.18                      # on brokerage + exchange txn + SEBI
+  # F&O presets (zerodha.com/charges + brokerage.js cal_futures / cal_options, verified 2026-12-07,
+  # after the Budget-2026 STT change). Same formula as equity; quantities are units (lots x lot size)
+  # and option values are PREMIUM values.
+  instruments:
+    nifty_fut:
+      statutory: {stt_sell: 0.0005, exchange_txn: 0.0000173, ipft: 0.000001, stamp_buy: 0.00002}
+    nifty_opt:
+      brokerage: {pct: 1.0, cap: 20.0, floor: 0.0}            # flat Rs 20 per executed order
+      statutory: {stt_sell: 0.0015, exchange_txn: 0.0003503, ipft: 0.000005, stamp_buy: 0.00003}
+  slippage:
+    base_bps: 3.0                  # per leg, liquid Nifty 50 names
+    range_frac: 0.05               # + this fraction of the fill bar's (high-low)/price, per leg
+    stress: [1, 2, 3]              # multipliers reported in the stress test
+
+backtest:
+  capital: 200000
+  leverage: 1.0                    # gross notional cap = equity * leverage (MIS margin would allow ~5x)
+  risk_per_trade: 0.0075           # fraction of equity lost at the stop for size multiplier 1.0
+  max_positions: 5
+  max_per_sector: 2
+  max_trades_per_day: 10
+  daily_loss_limit: 0.02           # realised day loss >= 2% of start-of-day equity -> no new entries
+  block_ca_exdates: true
+  max_entry_bar_range_atr: 1.0     # skip fills in a bar whose range > this * ATR (spread/anomaly proxy)
+  vix_regime_bins: [0.0, 0.33, 0.66, 1.0]    # on ctx_vix_pct_252 (point-in-time percentile)
+
+# ------------------------------------------------------------------ Phase 8: meta-model
+model:
+  seed: 42
+  holdout_frac: 0.20               # last 20% of trading days: locked vault, scored once per run
+  cv:
+    n_folds: 5                     # walk-forward (expanding) folds over the dev set
+    min_train_days: 15
+    embargo_days: 5                # dropped from training after each test block (CPCV / k-fold)
+    inner_val_frac: 0.20           # last 20% of each training fold: early stopping, calibration, thresholds
+  cpcv: {n_groups: 6, k_test: 2}
+  weights:
+    uniqueness: true
+    return_attribution: false      # multiply by clipped |net return| (AFML 4.6)
+    return_clip_q: 0.95
+    time_decay_c: 0.5              # oldest event weight relative to newest (1.0 = no decay)
+  features:
+    use_symbol_id: false           # true = add symbol as a smoothed category (memorisation risk)
+    symbol_min_count: 200
+    # Never features: identifiers, timestamps and raw price LEVELS (non-stationary, stock-specific)
+    exclude: [symbol, date, bar_start, bar_end, available_at, h_available_at, year, usable,
+              open, high, low, close, volume, vwap, vwap_up1, vwap_dn1, vwap_up2, vwap_dn2,
+              orb15_high, orb15_low, orb15_mid, orb30_high, orb30_low, orb30_mid, atr_d, ca_cum]
+    categorical: [strategy_id, side, sector_id]
+    # Directional features multiplied by side, so one pooled model reads them as "in the trade's
+    # favour" for longs and shorts alike (a per-row, fit-free transform; same offline and live).
+    side_aligned: ["^vwap_z$", "^vwap_dist_pct$", "^vwap_slope$", "^orb\\d+_dist_", "^orb\\d+_state$",
+                   "^flow_imbalance$", "^bar_ret$", "^ret_since_open$", "^i_d_", "^gap_from_prev_close_atr$",
+                   "^h_ret_", "^ctx_ret_5d$", "^ctx_rs_21d$", "^ctx_dist_ema50$", "^ctx_ema20_50_state$",
+                   "^ctx_SP500_ret$", "^ctx_us_overnight_mean$", "^ctx_fib\\d+_pos$"]
+    # Ablation groups (regex on column names). "event" columns are always included.
+    groups:
+      event: ["^ev_", "^strategy_id$", "^side$", "^sector_id$"]
+      G6_intraday: ["^vwap_", "^orb", "^clv$", "^flow_imbalance$", "^bar_ret$", "^ret_since_open$",
+                    "^minutes_since_open$", "^vol_tod_ratio$"]
+      G1_daily: ["^ctx_atr_pct$", "^ctx_vol_yz_20$", "^ctx_ret_5d$", "^ctx_rs_21d$", "^ctx_ema20_50_state$"]
+      G2_breadth_delivery: ["^ctx_deliv", "^ctx_breadth"]
+      G3_fno: ["^ctx_pcr", "^ctx_oi_", "^ctx_nifty_pcr"]
+      G4_global: ["^ctx_vix", "^ctx_SP500", "^ctx_us_", "^ctx_USDINR", "^ctx_BRENT"]
+      G5_hourly: ["^h_"]
+      G7_levels: ["^i_d_", "^gap_from_prev_close", "^ctx_fib", "^ctx_swing", "^ctx_dist_ema50$"]
+    ablation_order: [G6_intraday, G1_daily, G2_breadth_delivery, G3_fno, G4_global, G5_hourly, G7_levels]
+  preprocess:
+    winsor_q: [0.01, 0.99]         # fitted on the training fold only
+    corr_threshold: 0.90           # |spearman rho| pruning inside each fold
+    max_missing: 0.60              # drop features missing in > 60% of training rows
+  logistic: {C: 0.05, max_iter: 2000}
+  lgbm:
+    n_iter: 8                      # random configs drawn from the grid below (each logged as a trial)
+    n_estimators: 2000
+    early_stopping_rounds: 100
+    grid:
+      max_depth: [3, 4, 5]
+      num_leaves: [7, 15, 23]
+      min_child_samples: [50, 100, 250]
+      reg_alpha: [0.1, 1.0, 5.0]
+      reg_lambda: [1.0, 5.0, 20.0]
+      colsample_bytree: [0.4, 0.55, 0.7]
+      subsample: [0.6, 0.7, 0.8]
+      learning_rate: [0.01, 0.02, 0.03]
+  calibration: {methods: [sigmoid, isotonic], default: sigmoid, ece_bins: 10}
+  thresholds:
+    grid: [0.30, 0.80, 0.01]       # start, stop, step on calibrated probability
+    min_trades: 20                 # per side on the inner validation slice
+  sizing:
+    mode: sigmoid                  # binary | sigmoid | kelly
+    min_mult: 0.25
+    max_mult: 1.50
+    kelly_fraction: 0.25
+  architecture: [pooled, per_family]   # per_family = separate ORB / VWAP / level models
+  families: {orb15: orb, orb30: orb, vwap_pb: vwap, lvl_bo: level}
+  shap_top_k: 3
+  models_dir: models

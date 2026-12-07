@@ -1,0 +1,167 @@
+# Nifty 50 INDEX model ("Track N"). Extends model.yaml; only differences are listed here.
+# Prices are index points (no corporate actions, ca_cum = 1). The trader chooses futures or
+# options per trade, so results are reported in points plus futures and option-approx rupees.
+extends: model.yaml
+
+data:
+  universe: index
+  symbol: NIFTY50
+  track: track_n_5m                 # data/features/track_n_5m/year=*/
+  events_file: events_index_5m.parquet
+
+proxy:
+  # Index bars have no volume: the 50 constituents' summed rupee turnover stands in for it
+  # (so session VWAP, ORB volume and time-of-day volume work), plus intraday breadth.
+  turnover_unit: 10000000           # rupees -> crore
+  heavyweights: [HDFCBANK, RELIANCE, ICICIBANK, INFY, BHARTIARTL, LT, ITC, TCS, SBIN, AXISBANK]
+
+# ------------------------------------------------------------------ index rules (replace the stock set)
+# Candidate set frozen BEFORE looking at results; every rule x profile counts as a trial.
+strategies:
+  _replace: true
+  orb15:
+    type: orb
+    minutes: 15
+    sides: [long, short]
+    entry_window: ["09:30", "11:30"]
+    max_per_day: 1
+    filters: {vwap_align: true, max_width_atr: 0.8, min_rel_volume: null}
+    stop: {mode: opposite, atr_mult: 0.5, buffer_atr: 0.0}
+  orb30:
+    type: orb
+    minutes: 30
+    sides: [long, short]
+    entry_window: ["09:45", "12:00"]
+    max_per_day: 1
+    filters: {vwap_align: true, max_width_atr: 1.0, min_rel_volume: null}
+    stop: {mode: mid, atr_mult: 0.5, buffer_atr: 0.0}
+  vwap_pb:
+    type: vwap_pullback
+    sides: [long, short]
+    entry_window: ["09:50", "14:30"]
+    max_per_day: 2
+    cooldown_bars: 6
+    trend_bars: 6
+    trend_min_bars: 4
+    min_vwap_slope: 0.0
+    touch_tol_atr: 0.05
+    min_clv: 0.6
+    min_vol_tod_ratio: 0.8             # proxy turnover vs same slot
+    swing_bars: 6
+    stop_buffer_atr: 0.03
+    daily_trend_gate: false
+  lvl_bo:
+    type: breakout_volume
+    sides: [long, short]
+    entry_window: ["09:30", "14:30"]
+    max_per_day: 1
+    levels:
+      long: [prev_high, 2d_high, 5d_high, swing_res, cam_h3, r1]
+      short: [prev_low, 2d_low, 5d_low, swing_sup, cam_l3, s1]
+    min_swing_touches: 2
+    min_vol_tod_ratio: 1.2
+    max_extension_atr: 0.20
+    stop_buffer_atr: 0.05
+  lvl_rej:
+    type: level_reject
+    sides: [long, short]
+    entry_window: ["09:30", "14:30"]
+    max_per_day: 2
+    cooldown_bars: 6
+    levels:
+      long: [pivot, cpr_bc, s1, cam_l3, prev_low, prev_close]
+      short: [pivot, cpr_tc, r1, cam_h3, prev_high, prev_close]
+    min_clv: 0.6
+    max_close_dist_atr: 0.15
+    stop_buffer_atr: 0.03
+  gap_go:
+    type: gap
+    mode: go
+    sides: [long, short]
+    entry_window: ["09:30", "10:30"]
+    max_per_day: 1
+    min_gap_atr: 0.30
+  gap_fade:
+    type: gap
+    mode: fade
+    sides: [long, short]
+    entry_window: ["09:25", "11:00"]
+    max_per_day: 1
+    min_gap_atr: 0.30
+    max_gap_atr: 1.50
+  open_drive:
+    type: open_drive
+    sides: [long, short]
+    entry_window: ["09:40", "10:05"]
+    max_per_day: 1
+    min_move_atr: 0.35
+    min_clv: 0.6
+    min_breadth: 0.6
+    stop_atr: 0.5
+
+stops:
+  min_atr: 0.08                       # index: ~25-30 points at ATR 350
+  max_atr: 0.60
+
+barriers:
+  rr: null                            # per profile below (index labels use `profiles`)
+
+# Payoff profiles evaluated for every signal (index points; entry = next bar open):
+#   target = rr x initial risk (stop distance); eod = no target, exit at the vertical barrier.
+profiles:
+  p05: {rr: 0.5}
+  p1: {rr: 1.0}
+  p15: {rr: 1.5}
+  p2: {rr: 2.0}
+  eod: {rr: null}
+primary_profile: p1                   # frozen after the rules study (decision point 1)
+
+instrument:
+  lot_size: 65                        # NIFTY lot (NewBrdLotQty in the F&O bhavcopy, Dec 2026)
+  lots: 1
+  fut_slip_pts: 0.75                  # per leg: Nifty futures spread + market-order impact
+  opt_slip_rs: 0.50                   # per leg, rupees of premium (ATM weekly option)
+  opt_delta: 0.5                      # ATM call for longs, ATM put for shorts
+  opt_min_dte: 1                      # skip the option estimate on expiry day (gamma/theta blow-up)
+  trading_minutes: 375
+
+# ------------------------------------------------------------------ swing (1-10 day holds, daily bars)
+# Frozen candidate set; entry = next session OPEN after the signal close; exit = close of day N
+# after entry, or the protective stop (checked on daily high/low, stop first). Futures costs at the
+# entry price (rollover cost ignored). Dev = first 80% of sessions since `start`, holdout = rest.
+swing:
+  start: "2008-01-01"
+  holds: [3, 5, 10]
+  stop_atr: 1.5
+  min_trades: 100
+  rules:
+    pullback_long: {side: long}          # close > EMA50 and close < EMA20 (dip inside an uptrend)
+    rally_short: {side: short}           # close < EMA50 and close > EMA20 (bounce inside a downtrend)
+    breakout20_long: {side: long}        # close above the prior 20-day high
+    breakdown20_short: {side: short}     # close below the prior 20-day low
+    nr7_long: {side: long}               # narrowest range of 7 days, close in upper half, above EMA50
+    nr7_short: {side: short}             # narrowest range of 7 days, close in lower half, below EMA50
+
+# ------------------------------------------------------------------ index model (decision point 2)
+# Small hand-picked feature set, strong regularisation, logistic by default. Gates in src/model/gates.py.
+index_model:
+  features: [stop_dist_atr, minutes_since_open, vwap_z, vwap_slope, orb15_width_atr, clv, bar_ret,
+             ret_since_open, vol_tod_ratio, gap_from_prev_close_atr, nx_above_vwap_pct, nx_up_pct,
+             nx_heavy_ret, nx_dispersion, nx_vix_ret_open, nx_bnf_rel, ctx_atr_pct, ctx_ret_5d,
+             ctx_dist_ema20, ctx_cpr_width_pct, ctx_vix, ctx_vix_chg_1d, ctx_nifty_pcr_oi,
+             ctx_us_overnight_mean, ctx_days_to_expiry]
+  categorical: [strategy_id]
+  C: 0.05
+  n_folds: 5
+  min_train_days: 500
+  embargo_days: 2
+  cpcv: {n_groups: 6, k_test: 2}
+  threshold_grid: [0.40, 0.70, 0.02]
+  min_trades_inner: 50
+gates:
+  min_oof_trades: 150
+  min_cpcv_pos_frac: 0.70
+  min_dsr: 0.95
+  max_pbo: 0.30
+  min_holdout_trades: 40
+  min_holdout_ratio: 0.5

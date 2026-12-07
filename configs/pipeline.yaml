@@ -1,0 +1,104 @@
+# Data-engineering config: paths, sessions, symbol mapping, source timing.
+# All times are Asia/Kolkata (IST) unless a tz is given explicitly.
+
+paths:
+  raw: data/raw
+  meta: data/meta
+  processed: data/processed
+  features: data/features
+  reports: reports
+  live: data/live
+
+timezone: Asia/Kolkata
+
+session:
+  pre_open_start: "09:00"
+  open: "09:15"
+  close: "15:30"
+  # Yahoo intraday quirk: bars starting at/after this time are sporadic and the last
+  # one carries the closing-auction volume. They are tagged and excluded from VWAP/flow.
+  # Diwali Muhurat trading: ~1h evening session (outside 09:15-15:30); EOD files exist for the date
+  muhurat_dates: ["2024-11-01", "2025-10-21", "2026-11-08"]
+  close_anomaly_from: "15:15"
+
+# When each NSE-derived dataset becomes known (used as `available_at`).
+availability:
+  yahoo_daily_nse: "15:30"     # EOD bar, known at the close
+  bhavcopy: "18:30"            # NSE publishes ~18:00 IST
+  fno_bhavcopy: "18:30"
+
+# Market close of each global series in its own exchange timezone. A daily bar dated D
+# becomes known at D <close_time> <tz>, converted to IST. merge_asof(direction="backward",
+# allow_exact_matches=False) against NSE timestamps then guarantees no look-ahead.
+global_series:
+  SP500:     {tz: America/New_York, close: "16:00"}
+  NASDAQ:    {tz: America/New_York, close: "16:00"}
+  DOW:       {tz: America/New_York, close: "16:00"}
+  US10Y:     {tz: America/New_York, close: "17:00", level_series: true}   # yield: use diffs
+  DXY:       {tz: America/New_York, close: "17:00"}
+  WTI_CRUDE: {tz: America/New_York, close: "17:00"}
+  BRENT:     {tz: America/New_York, close: "17:00"}
+  GOLD:      {tz: America/New_York, close: "17:00"}
+  NIKKEI:    {tz: Asia/Tokyo,       close: "15:30"}   # 12:00 IST -> NOT known at NSE open
+  HANGSENG:  {tz: Asia/Hong_Kong,   close: "16:10"}   # 13:40 IST
+  USDINR:    {tz: UTC,              close: "23:59"}   # Yahoo FX daily bar ends at UTC midnight
+
+indian_indices: [NIFTY50, BANKNIFTY, INDIAVIX, NIFTYIT, NIFTYAUTO, NIFTYFMCG, NIFTYPHARMA,
+                 NIFTYMETAL, NIFTYENERGY, NIFTYREALTY, NIFTYINFRA, NIFTYPSUBANK, NIFTYFIN]
+benchmark: NIFTY50
+
+# F&O underlying name -> Yahoo index file (for spot/ATR of index options)
+fno_index_map: {NIFTY: NIFTY50, BANKNIFTY: BANKNIFTY, FINNIFTY: NIFTYFIN}
+
+# Canonical (current) symbol -> historical aliases. Rows under an alias are re-keyed to
+# the canonical symbol. Verified against bhavcopy: ZOMATO last 2025-04, ETERNAL from 2025-04;
+# TATAMOTORS last 2025-10 (PV/CV demerger), TMPV from 2025-10.
+symbol_aliases:
+  ETERNAL: [ZOMATO]
+  TMPV: [TATAMOTORS]
+
+# Yahoo's pre-2007 Indian daily history has bad prints; 2015+ leaves ample warm-up for EMA200/52w.
+daily_history_start: "2015-01-01"
+
+corporate_actions:
+  jump_threshold: 0.25          # flag |overnight return| > 25%
+  market_move_threshold: 0.05   # ... when the benchmark moved less than 5%
+  # Exact factors where the opening-gap estimate is not a clean ratio (demergers).
+  # factor = new price / old price on the ex-date (special pre-open discovered price / prev close)
+  overrides:
+    - {symbol: ITC, date: "2025-01-06", factor: 0.94601, note: "ITC Hotels demerger, pre-open 455.60 / 481.60"}
+    - {symbol: TMPV, date: "2025-10-14", factor: 0.60537, note: "Tata Motors PV/CV demerger, pre-open 400.00 / 660.75"}
+
+bhavcopy:
+  series_for_breadth: [EQ, BE]
+  series_for_stock_features: [EQ]
+
+fno:
+  index_underlyings: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50]
+
+storage:
+  format: parquet
+  compression: snappy
+
+# Nifty 50 industry -> sector index used for sector-relative strength (others -> NIFTY50)
+sector_index_map:
+  Automobile and Auto Components: NIFTYAUTO
+  Fast Moving Consumer Goods: NIFTYFMCG
+  Financial Services: NIFTYFIN
+  Healthcare: NIFTYPHARMA
+  Information Technology: NIFTYIT
+  Metals & Mining: NIFTYMETAL
+  Oil Gas & Consumable Fuels: NIFTYENERGY
+  Power: NIFTYENERGY
+  Construction: NIFTYINFRA
+  Construction Materials: NIFTYINFRA
+  Capital Goods: NIFTYINFRA
+  Industry: NIFTYINFRA
+  Services: NIFTYINFRA
+  Telecommunication: NIFTYINFRA
+  Consumer Durables: NIFTY50
+  Consumer Services: NIFTY50
+
+# Raw folder per intraday interval (data/raw/<source>/<interval>/<SYMBOL>.csv.gz, vendor-neutral
+# schema). "auto" = smartapi once `python -m src.live.smartapi_feed backfill` has filled it, else yahoo.
+intraday_source: {1h: auto, 15m: auto, 5m: auto, 1m: auto}

@@ -1,0 +1,43 @@
+# ---- secrets (never commit) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.streamlit/secrets.toml
+
+# ---- logs (can contain API keys and account details) ----
+logs/
+*.log
+
+# ---- local tools / scratch ----
+temp/
+.claude/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---- python environment / caches ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+
+# ---- market data (large, rebuildable, and redistribution is not allowed) ----
+# keep only the folder guide and the two small reference lists the code needs
+data/*
+!data/README.md
+!data/meta/
+data/meta/*
+!data/meta/nifty50_list.csv
+!data/meta/nse_holidays.csv
+
+# ---- trained models (rebuildable) ----
+models/
