@@ -10,8 +10,8 @@
   breadth (stocks above VWAP) swung >= 20 points against the trade
   BankNifty moved against the trade by >= 0.3% relative to Nifty
   time exit                                 -> no follow-through
-Signals that were NOT sent (limit reached / another trade open) are shown too, with what they
-would have done, so the trader sees everything the rules saw.
+Two books: "Your trades" (cards Telegram sent + what the trader tapped) and "System's paper trades"
+(every model signal, sent or held, with what it would have done).
 """
 from __future__ import annotations
 
@@ -37,7 +37,9 @@ OPS = ROOT / "data" / "ops"
 def simulate(sig: dict, tn: pd.DataFrame, vertical: str) -> tuple[dict, pd.DataFrame]:
     sbar = pd.Timestamp(sig["signal_time"]) - pd.Timedelta(minutes=5)        # signal_time = bar close
     after = tn[tn["bar_start"] > sbar]
-    tr = TradeTracker(sig["signal_id"], int(sig["side"]), float(sig["stop"]), 1.0, vertical)
+    mb = sig.get("max_bars")
+    tr = TradeTracker(sig["signal_id"], int(sig["side"]), float(sig["stop"]), float(sig.get("rr") or 1.0), vertical,
+                      max_bars=int(mb) if mb is not None and np.isfinite(float(mb)) else None)
     evs, used = [], []
     for b in after.to_dict("records"):
         evs += tr.on_bar(b)
@@ -47,7 +49,7 @@ def simulate(sig: dict, tn: pd.DataFrame, vertical: str) -> tuple[dict, pd.DataF
     if not evs or evs[0].kind == "cancel":
         return {"outcome": "cancel"}, pd.DataFrame(used)
     last = evs[-1]
-    out = {"entry": tr.entry, "entry_time": str(evs[0].time), "risk": tr.risk,
+    out = {"entry": tr.entry, "entry_time": str(evs[0].time), "risk": tr.risk, "target": tr.target,
            "outcome": last.kind if tr.done else "open", "exit": last.price if tr.done else np.nan,
            "exit_time": str(last.time), "pts": last.pts if tr.done else np.nan,
            "mfe": (tr.result or {}).get("mfe", np.nan), "mae": (tr.result or {}).get("mae", np.nan),
@@ -69,11 +71,12 @@ def explain(sig: dict, res: dict, path: pd.DataFrame, levels: dict[str, float]) 
                 "(we can't know which came first, so the backtest assumes the worse)."]
     if oc == "stop" and res.get("bars", 99) <= 3:
         why.append("False breakout: reversed almost immediately (stopped within 15 min).")
-    if np.isfinite(risk) and res.get("mfe", 0) >= 0.8 * risk and oc in ("stop", "time_exit"):
-        why.append(f"Nearly worked: was {res['mfe']:+.0f} pts in favour (target {risk:.0f}) before turning.")
+    want = abs((res.get("target") or np.nan) - res.get("entry", np.nan)) if res.get("target") else risk
+    if np.isfinite(want) and res.get("mfe", 0) >= 0.8 * want and oc in ("stop", "time_exit"):
+        why.append(f"Nearly worked: was {res['mfe']:+.0f} pts in favour (target {want:.0f}) before turning.")
     if len(path) and np.isfinite(risk):
         best = path["high"].max() if side > 0 else path["low"].min()
-        entry, tgt = res["entry"], res["entry"] + side * risk
+        entry, tgt = res["entry"], res.get("target") or res["entry"] + side * risk
         lo, hi = sorted([entry, tgt])
         near = [(n, v) for n, v in levels.items() if lo < v < hi and abs(best - v) <= 0.15 * risk]
         if near:
@@ -144,28 +147,51 @@ def render(r: dict, names: dict) -> str:
              f"Close {d['close']:,.0f} ({d['close'] - pc:+,.0f} pts, {(d['close'] / pc - 1) * 100:+.2f}%) · "
              f"range {d['low']:,.0f}–{d['high']:,.0f} ({d['range']:,.0f} pts = {d['range_atr']:.1f}× ATR)",
              f"Day type: {e(d['type'])}"]
-    sent = [s for s in r["signals"] if s.get("sent")]
-    unsent = [s for s in r["signals"] if not s.get("sent")]
-    tot = sum(s.get("pts") or 0 for s in sent if s.get("pts") is not None and np.isfinite(s.get("pts")))
-    lines += ["", f"<b>Signals sent: {len(sent)}</b>" + (f" · total {tot:+,.0f} pts before costs (paper)" if sent else "")]
     icon = {"target": "🎯", "stop": "🛑", "time_exit": "⏰", "cancel": "↩️", "open": "…"}
-    for s in sent:
-        word = "BUY" if s["side"] > 0 else "SELL"
+
+    def pts_txt(s):
         p = s.get("pts")
-        ptxt = f"{p:+,.0f} pts" if p is not None and np.isfinite(p) else ""
-        lines.append(f"{icon.get(s.get('outcome'), '')} {pd.Timestamp(s['signal_time']):%H:%M} {word} "
-                     f"{e(names.get(s['rule'], s['rule']))}: {e(s.get('outcome', '?')).replace('_', ' ')} {ptxt}")
-        lines += [f"   • {e(w)}" for w in s["why"][:3]]
-    if unsent:
-        lines += ["", f"<b>Not sent ({len(unsent)})</b> — what they would have done:"]
-        for s in unsent[:8]:
-            p = s.get("pts")
-            ptxt = f"{p:+,.0f} pts" if p is not None and np.isfinite(p) else ""
-            lines.append(f"{icon.get(s.get('outcome'), '')} {pd.Timestamp(s['signal_time']):%H:%M} "
-                         f"{'BUY' if s['side'] > 0 else 'SELL'} {e(names.get(s['rule'], s['rule']))}: "
-                         f"{e(str(s.get('outcome', '?')).replace('_', ' '))} {ptxt} ({e(s.get('skip_reason', ''))})")
-    if not r["signals"]:
-        lines.append("No rule fired today.")
+        return f"{p:+,.0f} pts" if p is not None and np.isfinite(p) else ""
+
+    def line(s, extra=""):
+        word = "BUY" if s["side"] > 0 else "SELL"
+        name = "model" if s["rule"] == "model" else names.get(s["rule"], s["rule"])
+        conf = f" ({s['p'] * 100:.0f}%)" if s.get("p") is not None else ""
+        return (f"{icon.get(s.get('outcome'), '')} {pd.Timestamp(s['signal_time']):%H:%M} {word} {e(name)}{conf}: "
+                f"{e(str(s.get('outcome', '?')).replace('_', ' '))} {pts_txt(s)}{extra}")
+    sent = [s for s in r["signals"] if s.get("sent")]
+    took = [s for s in sent if s.get("decision") == "Took it"]
+    # --- the trader's book: what Telegram sent and what he tapped
+    lines += ["", f"<b>Your trades (Telegram)</b>: {len(sent)} card(s) sent, you took {len(took)}"]
+    for s in sent:
+        lines.append(line(s, f" · you: {e(s.get('decision', '–'))}"))
+        lines += [f"   • {e(w)}" for w in s["why"][:2]]
+    if took:
+        tp = sum(s["pts"] for s in took if s.get("pts") is not None and np.isfinite(s["pts"]))
+        lines.append(f"Your taken trades: {tp:+,.0f} index pts before costs (if held to the system's exit).")
+    extra = [s for s in sent if not s.get("system", True)]
+    if extra:
+        n_beyond = sum(1 for s in extra if s.get("extra") == "beyond")
+        n_late = sum(1 for s in extra if s.get("extra") == "late")
+        n_open = len(extra) - n_beyond - n_late
+        parts = []
+        if n_open:
+            parts.append(f"{n_open} came while the system's own paper trade was still open")
+        if n_beyond:
+            parts.append(f"{n_beyond} were the model's picks 5–8 of the day")
+        if n_late:
+            parts.append(f"{n_late} were its 9th or later picks (these lost money on average in testing)")
+        lines.append("Outside the tested list: " + "; ".join(parts) + ".")
+    # --- the system's own paper book: the tested trade list (one open trade at a time, every signal followed)
+    allp = [s for s in r["signals"] if s.get("system", True)]
+    tot = sum(s["pts"] for s in allp if s.get("pts") is not None and np.isfinite(s["pts"]))
+    wins = sum(1 for s in allp if s.get("outcome") == "target")
+    lines += ["", f"<b>System's paper trades</b>: {len(allp)} signal(s), {wins} hit target · "
+                  f"{tot:+,.0f} pts before costs"]
+    for s in allp[:10]:
+        lines.append(line(s, "" if s.get("sent") else f" (not sent to you: {e(s.get('skip_reason', ''))})"))
+    if not allp:
+        lines.append("The model found no trade worth its costs today.")
     if r["alerts"]:
         lines += ["", "Alerts today: " + ", ".join(f"{k.replace('_', ' ')} ×{v}" for k, v in r["alerts"].items())]
     lines += ["", f"Data: {d['bars']} of 75 five-minute bars received."]
@@ -202,7 +228,7 @@ def main() -> None:
     print(rep["text"].encode("ascii", "replace").decode())
     if a.send:
         from ..notify import get_notifier
-        get_notifier().send("eod", rep["text"], "INFO", dedup_key=f"eod:{rep['date']}")
+        get_notifier().send("eod", rep["text"], "WARN", dedup_key=f"eod:{rep['date']}")
 
 
 if __name__ == "__main__":

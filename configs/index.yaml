@@ -124,6 +124,15 @@ instrument:
   opt_delta: 0.5                      # ATM call for longs, ATM put for shorts
   opt_min_dte: 1                      # skip the option estimate on expiry day (gamma/theta blow-up)
   trading_minutes: 375
+  option_model: bs                    # bs = Black-Scholes repricing at entry and exit (IV = fitted ratio x VIX,
+                                      #      configs/iv_ratio.json); linear = old delta 0.5 - decay estimate
+  option_time: measured               # measured = decay per session by days to expiry, fitted on NSE option open/last
+                                      # prices (configs/iv_ratio.json clock); session = one full day (cautious);
+                                      # calendar = clock time (optimistic; used only as a sensitivity check)
+  option_dir: sell                    # sell = put for BUY / call for SELL (collects decay) -- the setup that passed
+                                      # every gate (sell_v3, run 20261208-233055); buy = call for BUY / put for SELL
+  option_wing_pts: 0                  # sell only: >0 also buys a protective option this far OTM (credit spread)
+  option_itm_pts: 0                   # 0 = ATM; 100 = two strikes in the money (higher delta, less decay)
 
 # ------------------------------------------------------------------ swing (1-10 day holds, daily bars)
 # Frozen candidate set; entry = next session OPEN after the signal close; exit = close of day N
@@ -158,6 +167,62 @@ index_model:
   cpcv: {n_groups: 6, k_test: 2}
   threshold_grid: [0.40, 0.70, 0.02]
   min_trades_inner: 50
+# ------------------------------------------------------------------ bar-level model ("Track M")
+# The model reads EVERY 5-min bar (Track N + src/features/bar_features.py) and decides BUY / SELL /
+# nothing itself. The rules above are no longer triggers; their conditions are pat_* input features.
+bar_model:
+  signal_window: ["09:25", "14:30"]   # signal bar END time; entry = next bar's open
+  max_hold_bars: 36                   # 3 hours, or the 15:10 time exit, whichever is first
+  # Payoff profiles tried (frozen list; each counts as a trial). stop = k x daily ATR from the signal
+  # close (k 0.15 ~ 50 pts at ATR 350); target = rr x actual risk from the entry; hold = max bars held
+  # (default max_hold_bars; 75 = until the 15:10 exit).
+  profiles:
+    k10r1: {k: 0.10, rr: 1.0}
+    k10r15: {k: 0.10, rr: 1.5}
+    k10r2: {k: 0.10, rr: 2.0}
+    k15r1: {k: 0.15, rr: 1.0}
+    k15r15: {k: 0.15, rr: 1.5}
+    k15r2: {k: 0.15, rr: 2.0}
+    k20r1: {k: 0.20, rr: 1.0}
+    k20r15: {k: 0.20, rr: 1.5}
+    k20r2: {k: 0.20, rr: 2.0}
+    # bigger moves, held up to 15:10 (frequency study, Dec 2026): ~90 / 125 / 180 pts at ATR 360
+    k25r1: {k: 0.25, rr: 1.0, hold: 75}
+    k25r15: {k: 0.25, rr: 1.5, hold: 75}
+    k25r2: {k: 0.25, rr: 2.0, hold: 75}
+    k35r1: {k: 0.35, rr: 1.0, hold: 75}
+    k35r15: {k: 0.35, rr: 1.5, hold: 75}
+    k35r2: {k: 0.35, rr: 2.0, hold: 75}
+    k50r1: {k: 0.50, rr: 1.0, hold: 75}
+    k50r15: {k: 0.50, rr: 1.5, hold: 75}
+    k50r2: {k: 0.50, rr: 2.0, hold: 75}
+  # Frequency study: cut-offs set on each training window's last 25% (never on test days) so the
+  # model gives about this many trades a day; one open trade at a time (a trader can hold one).
+  rates: [0.5, 1.0, 2.0]
+  one_position: true
+  calibration: sigmoid                # displayed score (isotonic made jumpy 100% scores)
+  instrument: option                  # judge net on ATM option buying (futures shown alongside)
+  exclude: [symbol, date, bar_start, bar_end, available_at, open, high, low, close, volume, vwap,
+            vwap_up1, vwap_dn1, vwap_up2, vwap_dn2, orb15_high, orb15_low, orb15_mid, orb30_high,
+            orb30_low, orb30_mid, atr_d, ca_cum, usable, nx_turnover, nx_n, ctx_nifty_call_wall,
+            ctx_nifty_put_wall, ctx_atr14]
+  lgbm: {n_estimators: 300, learning_rate: 0.03, num_leaves: 15, min_child_samples: 300,
+         colsample_bytree: 0.7, subsample: 0.7, subsample_freq: 1, reg_lambda: 5.0, verbose: -1}
+  select_folds: 3                     # quick walk-forward used only to choose the profile (dev days)
+  n_folds: 5
+  min_train_days: 500
+  embargo_days: 2
+  cpcv: {n_groups: 6, k_test: 2}
+  threshold_grid: [0.40, 0.80, 0.01]
+  min_trades_inner: 60
+  cooldown_bars: 6                    # same side cannot fire again within 30 minutes
+  max_signals_per_day: 4              # TESTED list: the model's first 4 picks a day feed the system paper book
+  trader_max_signals_per_day: 99      # Telegram feed: the same picks with no practical daily cap (max seen 12)
+  trader_max_taken_per_day: 8         # ...but at most 8 trades TAKEN a day; skipped / untapped / held cards don't
+                                      # count (user, 2026-12-09). Final exam by pick of the day: 1-4 58% won
+                                      # +Rs292/trade; 5-8 55% +Rs107; 9+ 52% -Rs79 (-Rs149 at 2x slippage).
+                                      # Cards from the 9th pick say so.
+  outlier_max_frac: 0.25              # > 25% of features outside the training 1-99% range -> no signal
 gates:
   min_oof_trades: 150
   min_cpcv_pos_frac: 0.70

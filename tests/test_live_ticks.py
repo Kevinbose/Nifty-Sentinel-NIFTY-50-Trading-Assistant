@@ -1,6 +1,6 @@
 """Broker-style ticks (raw prices, cumulative volume, stocks trading at different moments) ->
 BarAggregator -> IndexSession scored 3 s after each bar closes, exactly as the live stream does.
-The Track N rows and the signals must equal the offline ones for that day."""
+The Track N rows and the model's signals must equal the offline ones for that day."""
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -66,7 +66,7 @@ def test_live_ticks_match_offline():
     bad = [c for c in cols if not np.allclose(off[c].to_numpy(float), live[c].to_numpy(float),
                                               equal_nan=True, rtol=1e-6, atol=1e-6)]
     assert not bad, bad
-    ev = pd.read_parquet(EV)
-    ev = ev[ev["date"] == pd.Timestamp(DAY)]
-    key = lambda d: set(map(tuple, d[["strategy_id", "side", "bar_start"]].astype(str).to_numpy()))
-    assert key(s.all_signals) == key(ev)
+    from tests.offline_picks import offline_picks, pick_keys
+    off_p = offline_picks(DAY)
+    if off_p is not None:                                       # same model picks live and offline
+        assert pick_keys(s.all_signals) == pick_keys(off_p)

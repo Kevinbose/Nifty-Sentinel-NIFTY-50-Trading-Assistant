@@ -77,6 +77,27 @@ def record_feedback(signal_id: str, chat_id: str, action: str, now: datetime, ba
                              "ts": now.isoformat()}) + "\n")
 
 
+DECISION_NOTE = {"took": "✅ Your decision: Took it ({t}). Tap Exited when you close it; you'll also get "
+                          "a message if it hits its stop or target.",
+                 "skipped": "⏭ Your decision: Skipped ({t}). The next signal will be sent.",
+                 "exited": "🏁 Your decision: Exited ({t})."}
+
+
+def mark_card(client: TelegramClient, chat: str, message_id: int, signal_id: str, action: str, now: datetime,
+              base: Path | None = None) -> None:
+    """Edit the signal card to show the trader's latest tap (buttons stay, so he can tap Exited later)."""
+    rec = next((r for r in Outbox(now.date(), base).records()
+                if r.get("type") == "signal" and (r.get("payload") or {}).get("signal_id") == signal_id), None)
+    if rec is None:
+        return
+    from ..reports.signal_card import buttons
+    text = rec["text"] + "\n\n<b>" + html.escape(DECISION_NOTE[action].format(t=f"{now:%H:%M}"), quote=False) + "</b>"
+    try:
+        client.edit_message(chat, message_id, text, buttons=buttons(signal_id))
+    except TelegramError as exc:
+        log.warning("could not mark card: %s", exc)
+
+
 def handle(update: dict, client: TelegramClient, allowed: set[str], notifier, base: Path | None = None) -> None:
     now = now_ist()
     if "callback_query" in update:
@@ -88,6 +109,9 @@ def handle(update: dict, client: TelegramClient, allowed: set[str], notifier, ba
         if len(parts) == 3 and parts[0] == "fb" and parts[2] in ACTIONS:
             record_feedback(parts[1], chat, parts[2], now, base)
             client.answer_callback(cq["id"], f"Noted: {ACTIONS[parts[2]]}")
+            mid = cq.get("message", {}).get("message_id")
+            if mid is not None:
+                mark_card(client, chat, mid, parts[1], parts[2], now, base)
         return
     msg = update.get("message") or {}
     chat = str(msg.get("chat", {}).get("id", ""))

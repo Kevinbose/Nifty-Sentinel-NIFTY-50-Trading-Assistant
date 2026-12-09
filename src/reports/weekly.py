@@ -45,20 +45,35 @@ def load_journal(base: Path | None = None) -> pd.DataFrame:
         return pd.DataFrame()
     j = pd.read_parquet(f)
     j["date"] = pd.to_datetime(j["date"])
-    for c in ("side", "entry", "exit", "pts", "mfe", "mae", "risk", "ref_entry", "stop"):
+    for c in ("side", "entry", "exit", "pts", "mfe", "mae", "risk", "ref_entry", "stop", "vix", "dte", "vix_exit"):
         if c in j:
             j[c] = pd.to_numeric(j[c], errors="coerce")
     j["sent"] = j["sent"].astype(str).str.lower().eq("true")
     return j
 
 
+def _minute(ts) -> float:
+    t = pd.Timestamp(ts)
+    return float(t.hour * 60 + t.minute - (9 * 60 + 15))
+
+
 def add_costs(j: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """net_pts = rupees per lot after costs / lot size. Model signals are scored on the instrument the
+    model was tested on (the ATM option, sold when instrument.option_dir = sell) when the journal has the
+    entry VIX and days to expiry; expiry day and older rows fall back to futures, as in the study."""
     fc = FnoCosts(cfg)
     lot = fc.lot
 
     def net(r):
         if not (np.isfinite(r.get("entry", np.nan)) and np.isfinite(r.get("exit", np.nan))):
             return np.nan
+        if r.get("rule") == "model" and pd.notna(r.get("vix")) and pd.notna(r.get("dte"))                 and pd.notna(r.get("entry_time")) and pd.notna(r.get("exit_time")):
+            m0 = _minute(r["entry_time"])
+            o = fc.option(int(r["side"]), r["entry"], r["exit"], float(r["vix"]), float(r["dte"]),
+                          max(_minute(r["exit_time"]) + 5 - m0, 0.0),
+                          vix_exit=float(r["vix_exit"]) if pd.notna(r.get("vix_exit")) else None, minute_entry=m0)
+            if np.isfinite(o["net_rs"]):
+                return o["net_rs"] / lot
         return fc.futures(int(r["side"]), r["entry"], r["exit"])["net_rs"] / lot
     j = j.copy()
     j["net_pts"] = j.apply(net, axis=1)
@@ -103,7 +118,13 @@ def build_weekly(end: pd.Timestamp | None = None, days: int = 7, base: Path | No
     j = load_journal(base)
     hist = rule_history(cfg["data"]["events_file"], cfg["primary_profile"],
                         int(cfg["instrument"]["lot_size"]) * int(cfg["instrument"].get("lots", 1)))
-    out = {"end": str(end.date()), "start": str(start.date()), "gate": gate_status().get("status", "NO_GO")}
+    hist = dict(hist)
+    g = gate_status()
+    if str(g.get("source", "")).startswith("bar_model"):   # model signals: expected win % = its out-of-sample record
+        w = ((g.get("model") or {}).get("stats") or {}).get("win_%")
+        if w is not None:
+            hist.update({("model", 1): {"win_%": w}, ("model", -1): {"win_%": w}})
+    out = {"end": str(end.date()), "start": str(start.date()), "gate": g.get("status", "NO_GO")}
     if j.empty:
         out.update(week={}, all={}, by_rule=[], trader={}, days=[])
         out["text"] = render(out)
@@ -113,7 +134,8 @@ def build_weekly(end: pd.Timestamp | None = None, days: int = 7, base: Path | No
     sent_wk, sent_all = wk[wk["sent"]], j[j["sent"]]
     out["week"] = block(sent_wk, hist)
     out["all"] = block(sent_all, hist)
-    out["all_rules_week"] = block(wk, hist)          # incl. signals not sent (limit / one open)
+    sysm = wk["system"].fillna(True).astype(bool) if "system" in wk else pd.Series(True, index=wk.index)
+    out["all_rules_week"] = block(wk[sysm], hist)    # the system's tested book (sent or not)
     names = reasons_cfg()["rule_names"]
     by = []
     for (rule, side), g in sent_all.groupby(["rule", "side"]):
@@ -149,12 +171,16 @@ def render(r: dict) -> str:
     if not w or not w.get("trades"):
         lines.append("No completed signals this week.")
     else:
-        lines += [f"Signals sent: {w['trades']} · won {w['wins']} ({w['win_%']:.0f}%)",
+        lines += [f"Cards sent to you: {w['trades']} · won {w['wins']} ({w['win_%']:.0f}%)",
                   f"Points: {w['gross_pts']:+,.0f} before costs, {w['net_pts']:+,.0f} after costs "
-                  f"(1 futures lot ≈ {'+' if w['net_pts'] >= 0 else '−'}₹{abs(w['net_pts']) * 65:,.0f})",
+                  f"(1 lot of the tested trade ≈ {'+' if w['net_pts'] >= 0 else '−'}₹{abs(w['net_pts']) * 65:,.0f})",
                   f"Backtest expected about {w['backtest_win_%']:.0f}% wins; with only {w['trades']} trades the "
                   f"true rate could be {w['win_range'][0]:.0f}–{w['win_range'][1]:.0f}%. "
                   + ("This week is in line with the test." if w["in_line"] else "This week is OUTSIDE that range: worth a look.")]
+    pb = r.get("all_rules_week") or {}
+    if pb.get("trades"):
+        lines += ["", f"<b>System's paper book</b> (the tested list, one trade at a time): {pb['trades']} trades, "
+                      f"{pb['win_%']:.0f}% wins, {pb['net_pts']:+,.0f} pts after costs"]
     a = r.get("all") or {}
     if a.get("trades"):
         lines += ["", f"<b>Since going live</b>: {a['trades']} signals, {a['win_%']:.0f}% wins, "
@@ -193,7 +219,7 @@ def main() -> None:
     print(rep["text"].encode("ascii", "replace").decode())
     if a.send:
         from ..notify import get_notifier
-        get_notifier().send("weekly_scorecard", rep["text"], "INFO", dedup_key=f"weeklyscore:{rep['end']}")
+        get_notifier().send("weekly_scorecard", rep["text"], "WARN", dedup_key=f"weeklyscore:{rep['end']}")
 
 
 if __name__ == "__main__":

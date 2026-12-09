@@ -230,15 +230,46 @@ def download_fo(s: requests.Session, years: float) -> None:
         time.sleep(0.35)
 
 
+def download_fo_ohlc(s: requests.Session, years: float) -> None:
+    """Nifty index options' daily open / high / low / close / last-trade prices from the same UDiFF
+    F&O bhavcopy (strikes within 5% of the index, expiries up to 45 days). Used only to measure how
+    much value premiums lose during market hours (src/labels/option_pricing.py --clock)."""
+    out_dir = FO / "nifty_options_ohlc"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    start = max(date(2024, 7, 8), date.today() - timedelta(days=int(365 * years)))
+    for d in [x for x in trading_days(years) if x >= start]:
+        out = out_dir / f"{d:%Y%m%d}.csv.gz"
+        if out.exists():
+            continue
+        r = get(s, f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{d:%Y%m%d}_F_0000.csv.zip")
+        if r is None:
+            continue
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            df = pd.read_csv(z.open(z.namelist()[0]))
+        o = df[(df["TckrSymb"] == "NIFTY") & (df["FinInstrmTp"] == "IDO")]
+        dte = (pd.to_datetime(o["XpryDt"]) - pd.Timestamp(d)).dt.days
+        o = o[((o["StrkPric"] / o["UndrlygPric"] - 1).abs() <= 0.05) & (dte <= 45)][
+            ["TradDt", "XpryDt", "StrkPric", "OptnTp", "OpnPric", "HghPric", "LwPric", "ClsPric", "LastPric",
+             "UndrlygPric", "TtlTradgVol", "TtlNbOfTxsExctd"]]
+        o.to_csv(out, index=False)
+        log.info("fo-ohlc %s nifty option rows=%d", d, len(o))
+        time.sleep(0.35)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", type=float, default=3.0, help="history for NSE archives")
-    ap.add_argument("--only", choices=["meta", "yahoo", "bhav", "fo"])
+    ap.add_argument("--only", choices=["meta", "yahoo", "bhav", "fo", "fo-ohlc"],
+                    help="fo-ohlc: Nifty option open/close prices only (not part of the default run)")
     ap.add_argument("--refresh-recent", type=int, default=0, metavar="DAYS",
                     help="also append the last DAYS of Yahoo daily/global bars to existing files (nightly)")
     a = ap.parse_args()
     setup_logging()
     s = requests.Session()
+    if a.only == "fo-ohlc":
+        download_fo_ohlc(s, a.years)
+        log.info("done")
+        return
     symbols = download_meta(s)
     if a.only in (None, "yahoo"):
         download_yahoo(symbols, a.refresh_recent)

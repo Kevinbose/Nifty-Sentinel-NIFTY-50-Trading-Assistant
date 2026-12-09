@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import threading
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -53,7 +54,7 @@ def kit(d: date, notifier=None, base: Path | None = None) -> str:
     if not f.exists():
         morning(d, notifier, base)
     notifier = notifier or get_notifier()
-    mid = notifier.send("kit", f.read_text(encoding="utf-8"), "INFO", dedup_key=f"kit:{d}")
+    mid = notifier.send("kit", f.read_text(encoding="utf-8"), "WARN", dedup_key=f"kit:{d}")
     return "sent" if mid else "duplicate"
 
 
@@ -66,17 +67,70 @@ def stream(d: date, notifier=None, base: Path | None = None) -> str:
     out = day_dir(d, base)
     sess = IndexSession(d, notifier)
     hb = out / "heartbeat.json"
+    late = out / "late_start.json"
+    # The live feed starts at once; its bars are held in `buf` until `prepare` has (a) on a late
+    # start, fetched today's finished candles, and (b) silently replayed the saved bars after a
+    # restart. Then the held bars are added, so no 5-min slot is lost while preparing.
+    gate = threading.Lock()
+    prep = {"ready": False, "buf": [], "cut": None, "filled": False}
 
     def keep(df: pd.DataFrame) -> None:
         if df is not None and len(df):
             f = out / "bars_5m.csv"
             df.to_csv(f, mode="a", header=not f.exists(), index=False)
 
+    def prepare() -> None:
+        try:
+            now = pd.Timestamp.now(tz=IST)
+            if not (out / "bars_5m.csv").exists() and now >= pd.Timestamp(f"{d} 09:20").tz_localize(IST):
+                # started after the first bar closed: fetch today's finished candles so the day's
+                # features (open, range, since-open moves) are right. Signals on those bars were never
+                # sent; they go to the system's paper book only (IndexSession.late_until).
+                from ..clean.sessions import tag_bars
+                from ..live.smartapi_feed import today_bars
+                bars, cut = today_bars(needed_symbols())
+                if bars:
+                    tag_bars(pd.DataFrame(bars), 5).to_csv(out / "bars_5m.csv", index=False)
+                    late.write_text(json.dumps({"until": cut.isoformat(), "bars": len(bars)}))
+                    log.info("late start: filled %d bars up to %s", len(bars), cut)
+                    prep["filled"] = True
+            if late.exists():
+                sess.late_until = pd.Timestamp(json.loads(late.read_text())["until"])
+                prep["cut"] = sess.late_until
+            if (out / "bars_5m.csv").exists():       # restarted mid-day: rebuild trackers / journal / taps silently
+                n = sess.resume(out / "bars_5m.csv")
+                log.info("resumed %d bars from the saved file (nothing re-sent)", n)
+                sess.close(out)
+        except Exception:
+            log.exception("preparing today's bars failed; continuing with the live feed only")
+            notifier.send("error", "⚠️ Could not fill today's earlier bars; signals use live bars only. Check the log.",
+                          "WARN", dedup_key=f"fill_err:{d}", audience="admin")
+        finally:
+            with gate:
+                if prep["filled"]:                   # bars that closed while THIS start was filling were never live
+                    sess.late_until = pd.Timestamp.now(tz=IST)
+                    info = json.loads(late.read_text())
+                    late.write_text(json.dumps({**info, "until": sess.late_until.isoformat(),
+                                                "filled_until": info.get("filled_until", info["until"])}))
+                for df in prep["buf"]:
+                    if prep["cut"] is not None:
+                        df = df[df["bar_start"] >= prep["cut"]]      # the filled bar wins over a partial live one
+                    keep(df)
+                    sess.on_bars(df, process=False)
+                prep["buf"], prep["ready"] = [], True
+
     def on_bars(intraday: pd.DataFrame, hourly: pd.DataFrame) -> None:
+        with gate:
+            if not prep["ready"]:
+                if intraday is not None and len(intraday):
+                    prep["buf"].append(intraday)
+                return
         keep(intraday)
         sess.on_bars(intraday, process=False)        # scored by on_health once the slot settles
 
-    def score(now) -> None:
+    def score(now, final: bool = False) -> None:
+        if not (prep["ready"] or final):
+            return
         try:
             n0 = len(sess.seen_bars)
             sess.process_ready(pd.Timestamp(now) - pd.Timedelta(seconds=SETTLE_S))
@@ -90,12 +144,16 @@ def stream(d: date, notifier=None, base: Path | None = None) -> str:
     def on_health(h: dict) -> None:
         h = {**h, "pid": __import__("os").getpid(), "written": pd.Timestamp.now(tz=IST).to_pydatetime().isoformat()}
         tmp = hb.with_suffix(".tmp")
-        tmp.write_text(json.dumps(h, default=str))
-        tmp.replace(hb)
+        try:
+            tmp.write_text(json.dumps(h, default=str))
+            tmp.replace(hb)
+        except OSError:              # Windows: the daemon / dashboard is reading it this instant; next second
+            pass
         score(pd.Timestamp.now(tz=IST))
 
+    threading.Thread(target=prepare, daemon=True).start()
     ws_stream(on_bars, symbols=needed_symbols(), stop_at=ops_cfg()["schedule"]["stream_stop"], on_health=on_health)
-    score(pd.Timestamp.now(tz=IST) + pd.Timedelta(hours=1))       # anything left after the close
+    score(pd.Timestamp.now(tz=IST) + pd.Timedelta(hours=1), final=True)   # anything left after the close
     sess.close(out)
     return f"{len(sess.seen_bars)} bars, {len(sess.sent_signals)} signals"
 
@@ -142,7 +200,7 @@ def eod(d: date, notifier=None, base: Path | None = None) -> str:
     rep = build_eod(out)
     save(rep, out, None if base is None else base / "_ops")     # replays keep their own journal
     notifier = notifier or get_notifier()
-    notifier.send("eod", rep["text"], "INFO", dedup_key=f"eod:{d}")
+    notifier.send("eod", rep["text"], "WARN", dedup_key=f"eod:{d}")
     return f"{len(rep['signals'])} signals reported"
 
 
@@ -167,16 +225,22 @@ def weekly(d: date, notifier=None, base: Path | None = None) -> str:
     _run(["-m", "src.model.index_study"], t)
     _run(["-m", "src.model.index_train"], t)
     after = json.loads(gp.read_text())["status"]
+    old = gp.with_name("gate_status_index_train.json")      # the retrained old model's own verdict
+    old_status = json.loads(old.read_text())["status"] if old.exists() else "NONE"
     with open(OPS / "promotions.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"ts": pd.Timestamp.now(tz=IST).to_pydatetime().isoformat(), "before": before, "after": after}) + "\n")
+        f.write(json.dumps({"ts": pd.Timestamp.now(tz=IST).to_pydatetime().isoformat(), "before": before,
+                            "after": after, "index_train": old_status}) + "\n")
     from ..reports.weekly import build_weekly
     from ..reports.weekly import save as save_weekly
     notifier = notifier or get_notifier()
     rep = build_weekly(pd.Timestamp(d))
     save_weekly(rep)
-    notifier.send("weekly_scorecard", rep["text"], "INFO", dedup_key=f"weeklyscore:{d}")
-    notifier.send("weekly", f"🗓 Weekly model check: {after} (was {before}). "
-                  + ("Alerts stay PAPER." if after == "NO_GO" else "Status changed: review reports/index_model_report.md."),
+    notifier.send("weekly_scorecard", rep["text"], "WARN", dedup_key=f"weeklyscore:{d}")
+    notifier.send("weekly", f"🗓 Weekly model check: live status {after} (was {before}); "
+                  f"old index model retrained: {old_status}. "
+                  + ("Alerts stay PAPER." if after == "NO_GO" else
+                     "No change to the live model." if after == before else
+                     "Status changed: review reports/index_model_report.md."),
                   "WARN" if after != before else "INFO", dedup_key=f"weekly:{d}", audience="admin")
     return after
 

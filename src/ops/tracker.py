@@ -29,6 +29,7 @@ class TradeTracker:
     stop: float
     rr: float
     vertical: str = "15:10"
+    max_bars: int | None = None          # bar-level model: max hold from the entry bar (same as labels)
     entry: float | None = None
     risk: float | None = None
     target: float | None = None
@@ -55,7 +56,7 @@ class TradeTracker:
         o, h, l, c = (np.array([b[k] for b in self.bars], dtype=float) for k in ("open", "high", "low", "close"))
         r = resolve_path(self.side, self.entry, self.stop, self.target, o, h, l, c)
         end_min = pd.Timestamp(bar["bar_end"]).hour * 60 + pd.Timestamp(bar["bar_end"]).minute
-        last = end_min >= hm_to_min(self.vertical)
+        last = end_min >= hm_to_min(self.vertical) or (self.max_bars is not None and len(self.bars) >= self.max_bars)
         if r["reason"] in ("sl", "tp") or last:
             self.done = True
             self.result = r
@@ -63,7 +64,7 @@ class TradeTracker:
             kind = {"sl": "stop", "tp": "target"}.get(r["reason"], "time_exit")
             msg = {"stop": f"🛑 Stop hit at {r['exit_px']:,.0f}: {pts:+,.0f} pts.",
                    "target": f"🎯 Target hit at {r['exit_px']:,.0f}: {pts:+,.0f} pts.",
-                   "time_exit": f"⏰ Time exit at {r['exit_px']:,.0f} ({self.vertical}): {pts:+,.0f} pts."}[kind]
+                   "time_exit": f"⏰ Time exit at {r['exit_px']:,.0f}: {pts:+,.0f} pts."}[kind]
             out.append(TrackEvent(kind, bar["bar_start"], r["exit_px"], pts,
                                   msg + f" Best it got: {r['mfe']:+,.0f} pts, worst {-r['mae']:,.0f} pts."))
         return out

@@ -575,12 +575,396 @@ Re-run on **10 years** of Nifty 5-minute data (Jan 2016 – Dec 2026, after the 
   - Holiday calendar and weekly-scorecard maths.
 
 ### Next
-1. **One live dry day:** set `NOTIFY_MODE=dry` in `.env` and run `python -m src.ops.daemon run` on a trading day. Messages go only to `data/live/<date>/outbox.jsonl`; watch the dashboard alongside.
-2. **One day to your Telegram only** (`NOTIFY_MODE=live`, only your chat ID), then add the trader's chat ID.
-3. **Optional pattern pack:** chart and candlestick patterns, RSI divergence and supply/demand zones, run through the same 10-year test.
-4. **Deployment** (free server) once the laptop runs are clean.
+Superseded by Part 2F: the rules above no longer send cards; a trained model does.
 
 Until a rule or model passes the gates, buy/sell alerts are marked **PAPER**; the morning kit, levels and market alerts are useful regardless.
+
+---
+
+## Part 2F: Model-driven signals (built 8 Dec 2026) — **NO_GO, cards stay PAPER**
+
+**Why:** until now, the BUY/SELL cards came from the 8 rules in Part 2E. The trader asked for a trained model instead. It reads every 5-minute candle together with the day so far and the previous days, then decides BUY, SELL or nothing. The card looks the same as before.
+
+The rules no longer trigger anything. They are now just input columns (0 / +1 / −1) that the model may use or ignore.
+
+### What the research said before building
+| Source | What it says | What we took |
+|---|---|---|
+| López de Prado, *Advances in Financial ML* (triple barrier, purged CV, CPCV, deflated Sharpe, PBO) | Label each bar by what comes first: stop, target or time. Test with purged folds so the future never leaks in | Labels, testing and gates |
+| freqtrade FreqAI (open source, 57k★) | Use the same inputs on 5m, 15m and 1h candles. Refuse to predict on days unlike the training data | Multi-timeframe inputs, "unusual day" filter |
+| Microsoft Qlib benchmarks; Grinsztajn et al. 2022 | Gradient-boosted trees beat LSTM and Transformer models on this kind of table | LightGBM, not deep learning |
+| Huddleston et al. 2023; Gao et al. 2018 | The last moves of the index's stocks, and the first 30 minutes, carry a little information | Breadth changes, first-30-min return |
+| Candlestick studies (Marshall 2006, Duvinage 2013) | Patterns alone don't make money after costs | Patterns are inputs only |
+| Published 5-min index models (a NIFTY model with AUC 0.52; a 944-day MNQ futures study) | Direction accuracy is 50–54%; no credible edge after costs | Realistic expectations, strict gates |
+
+I found no trustworthy open-source NIFTY intraday ML project to copy.
+
+### How it works (every 5-minute bar, 09:25–14:30)
+1. **Inputs** (185 columns, "Track M": `src/features/bar_features.py`, `candles.py`):
+   - Everything in Track N: levels, VWAP, opening range, breadth, VIX, F&O, global cues and previous days.
+   - The same indicators on 5-min, 15-min and 1-hour candles: returns, RSI, EMA distance and slope, ADX, higher highs / lower lows, position in range. Only *finished* 15m and 1h candles are used, so there is no peeking.
+   - 11 candlestick patterns, plus "reversal candle at a key level".
+   - The old 8 rules as on/off columns.
+   - Changes over 5 and 15 minutes in stocks rising, stocks above VWAP, heavyweights and VIX.
+   - Calendar: day of week, minutes to close, days to expiry, and the Tuesday-expiry era.
+2. **Two models** (`src/model/bar_model.py`). LightGBM asks "would a BUY here win after costs?" and "would a SELL here win after costs?". Both are tightly restrained (15 leaves, ≥300 bars per leaf) so they can't memorise the past.
+3. **Decision.** The same code runs offline and live. It signals only if all of these hold:
+   - the score clears the break-even win rate (about 70%);
+   - only one side qualifies;
+   - at least 30 minutes have passed since the last signal on the same side;
+   - there have been at most 4 signals today;
+   - today doesn't look unlike the training days.
+4. **Card.** The same layout as before, plus:
+   - the model's score;
+   - a **reality check** line showing what its past signals really did;
+   - the 3 inputs that pushed the score most (TreeSHAP), plus 1 against, in plain English.
+
+### What "win" means (`src/labels/bar_labels.py`)
+- **Entry:** the next bar's open.
+- **Stop:** k × the daily ATR, with k = 0.10, 0.15 or 0.20 (about 30–65 pts).
+- **Target:** 1, 1.5 or 2 × the risk.
+- **Exit:** at 15:10, or after 3 hours.
+- **Stop and target in the same bar:** counts as a loss. These are the same rules as the live trade tracker, and a test checks they match exactly.
+- **Money:** judged as **buying one lot of the ATM option**, the trader's instrument. The premium comes from VIX and days to expiry, with delta 0.5, time decay, all charges and slippage. Checked against real NSE closing premiums since Jul 2024: within ±10% at 1–3 days to expiry and about 15% high at 4–8 days (slightly pessimistic).
+
+### Testing (no peeking)
+- **Periods:** dev runs Jan 2016 – Oct 2024. The holdout (after 3 Oct 2024) stays locked unless everything else passes.
+- **Walk-forward:** train on the past only, test on the next block, and leave a gap so trades can't overlap.
+- **9 stop/target choices tried:** the best is picked on dev, and every try counts against it (deflated Sharpe).
+- **Shuffled-outcome test:** the same model trained on scrambled answers shows what luck looks like.
+
+### Result (run `20261208-162849`, full report `reports/index_bar_model_report.md`) — **NO_GO**
+Chosen profile: stop 0.10 × ATR (about 32 pts), target 1 × risk.
+
+| | Model (out of sample) | Same model on shuffled answers |
+|---|---|---|
+| Signals | 275 (one every ~6 days) | 46 |
+| Won | 61% | 46% |
+| Needed to break even | 70.5% | 72% |
+| Average win / loss, 1 lot | ₹247 / ₹591 | – |
+| Net per trade, 1 lot ATM option | **−₹79** | −₹364 |
+| Net at double slippage | −₹145 | – |
+| Net if done in futures | −₹400 | – |
+
+- **It does find something real:** 61% wins vs 46% by luck. On average the move goes its way by about 3 index points more than chance.
+- **It still loses money:** one lot of an ATM option costs more than that in charges, spread and time decay.
+- **Gates:**
+  - 4 of 5 independent test paths lose money, and the deflated Sharpe is 0.00.
+  - Failed: positive at 2× slippage, CPCV and DSR. The holdout was not opened.
+- **The scores are over-confident:** when it says 73% it wins 61%. The card shows both numbers.
+- **How often it would fire live:**
+  - The final model clears its cut-off only rarely: 3 signals in 2023, 1 in 2024, 1 in 2025 and 3 so far in 2026. Expect a card every few months, not every day.
+  - Why: its calibration step turns scores into a few fixed levels, and only a handful of bars a year land above 70%.
+  - The 3 from 2026, for illustration only (three trades prove nothing):
+    - 21 Jan BUY hit its stop: −₹862.
+    - 29 Sep BUY hit its target: +₹355.
+    - 6 Nov SELL hit its target: +₹821.
+
+### Two books: Telegram follows the trader's taps (`src/ops/books.py`)
+| Trader taps | What happens next |
+|---|---|
+| Skipped | Slot free: the next signal is sent |
+| Took it | Slot busy: later signals are held ("you're in a trade") and not sent |
+| Exited | Slot free again |
+| Took it, then stop / target / time exit | Slot frees itself; Telegram says "Your trade hit its target/stop … You're free for the next signal" |
+| No tap before the next signal | The earlier card counts as Skipped ("No tap") |
+
+- **Trade updates** (entry, stop, target) are sent only for cards he took.
+- **After a tap,** the card is edited to show his decision. The buttons stay, so he can change his mind; the last tap wins.
+- **System's paper book:** every model signal, sent or held, is followed to its end. It is shown separately on the dashboard and in the EOD and weekly reports.
+- **Restart-safe:** if the stream restarts mid-day, it silently replays today's saved bars and taps, then carries on.
+- **Not captured yet:** what he bought (strike, lots, expiry). You chose "Not now".
+
+### Example card (real signal, 6 Nov 2026, scored by the final model)
+```
+🧪 PAPER · 🔴 NIFTY SELL — model signal · 10:50
+
+Model score: 100% (needs 70% wins to break even)
+Reality check: its 229 past SELL signals, on days it never trained on, won 61% · avg ₹-86 per trade (1 lot options, after costs)
+
+Entry: 24,635 (don't chase beyond 24,627)
+Stop: 24,667 (32 pts)
+Target: 24,603 (+32 pts) · stretch 24,571
+Exit by: 13:50 if neither is hit
+Option idea: 24650 PE ≈ ₹154 premium; stop ≈ ₹138, target ≈ ₹170 (rough)
+
+Why (what the model looked at — not a promise)
+✅ Price 1,730 pts above the 5-day low
+✅ VIX is rising (10.0% since open): nervous market
+✅ Time of day (10:50)
+⚠️ 1-hour trend up (fast average above slow)
+
+Paper signal: the model has not passed its money tests. Watch it, don't trade it.
+```
+
+### Files
+| File | What it does |
+|---|---|
+| `src/features/bar_features.py`, `candles.py` | Track M inputs |
+| `src/labels/bar_labels.py` | Per-bar BUY/SELL outcomes for 9 profiles, in option and futures money |
+| `src/model/bar_model.py` | Training, walk-forward, gates, report |
+| `src/model/bar_scorer.py` | Live scoring |
+| `src/reports/model_reasons.py`, `signal_card.build_model_card` | Plain-English "Why" and the card |
+| `src/ops/books.py` | The trader's book |
+| `src/ops/live_index.py` | Model signals and both books, live and in replay |
+| `src/notify/bot.py` | Edits the card after a tap |
+
+**New tests:** labels = live tracker; inputs don't change when future bars are removed; 1h/15m candles finished only; candle patterns; every tap scenario; card layout; live replay = offline scores. The whole suite passes.
+
+### Commands
+Retrain, report and gate (about 5 minutes):
+```powershell
+.venv\Scripts\python.exe -m src.model.bar_model --config index.yaml
+```
+Replay a past day with no Telegram:
+```powershell
+.venv\Scripts\python.exe -m src.ops.daemon replay --date 2026-11-06 --notify dry
+```
+Run the tests:
+```powershell
+.venv\Scripts\python.exe -m pytest -q
+```
+
+### Next
+1. **Longer holds and a softer calibration were tried next:** see Part 2G.
+2. **Position capture** (strike, lots, expiry), when you want it.
+3. **Deployment** (free server) once laptop runs are clean.
+
+---
+
+## Part 2G: Frequency study, 1–2 trades a day, BUYING options (8 Dec 2026) — **NO_GO (decay measured)**
+
+> Selling the option instead passes every gate: see Part 2H.
+
+**The ask:** a model that reads 5-minute candles and gives at least 1–2 trades a day. 6–7 winners out of 10 is fine, as long as the trades make money.
+
+### Checked first, with plain maths
+- One 5-minute Nifty candle moves about 9–12 points. One option round trip (charges + spread + decay) costs ₹300–500, i.e. 10–15 points. **Predicting the next candle cannot pay**, even at 60% accuracy.
+- Bigger moves need fewer wins. With proper option pricing, 80–160 point moves need only about 56–62% wins at 1:1. Those had never been tested.
+
+### What was built
+| Piece | What it does |
+|---|---|
+| Black–Scholes option money (`src/labels/option_pricing.py`) | Prices the option at entry and exit (delta, gamma, time decay, VIX change). Implied vol = ratio × India VIX. The ratio by days to expiry is fitted on NSE bhavcopy ATM closes, Jul 2024–Dec 2026 |
+| Check on data it was not fitted on | Premium level within 7.4% (median; 13% for ≤ 7 days to expiry). Next-day change of the same contract: correlation 0.97 vs 0.93 for the old "delta 0.5" estimate. On 120+ point days the old estimate was 17–28 points off; Black–Scholes is 5–6 points off |
+| 9 bigger-move setups | Stop 0.25 / 0.35 / 0.5 × daily ATR (about 90 / 125 / 180 points today), target 1 / 1.5 / 2 × stop, held until 15:10. 18 setups in total |
+| Trade-rate cut-offs | About 0.5, 1 or 2 signals a day. The cut-off is set on the last quarter of each training window only, never by looking at the test day |
+| One open trade at a time | As a single trader would. A signal that arrives while a trade is open is skipped (live does the same) |
+| Luck baseline | On each day the model traded: the same number of random entries with a random side (20 draws) |
+| Trial ledger (`models/index_m/trials.json`) | Every setup ever tried counts against the result (deflated Sharpe). 108 so far |
+
+Two model types were tried, both fixed before seeing any result:
+- `base`: chance of a win after costs;
+- `ev`: expected rupees after costs.
+
+### Result (dev days 2016 → Oct 2024, out of fold; holdout never opened)
+Best 3 of each type, 1 lot (65) ATM option, one trade at a time:
+
+| Type | Setup | Trades / day | Won | Needed | ₹ / trade | At 2× slippage | In futures | Random entries |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| base | stop 0.35 × ATR, 1:1 | 0.56 | 53.9% | 54.8% | **−41** | −111 | −97 | −368 |
+| base | stop 0.2 × ATR, 1:1.5 | 0.46 | 44.9% | 46.5% | −55 | −125 | −287 | −267 |
+| base | stop 0.5 × ATR, 1:2 | 1.05 | 41.2% | 42.5% | −82 | −153 | −22 | −320 |
+| ev | stop 0.5 × ATR, 1:1.5 | 0.57 | 41.8% | 42.5% | **−42** | −112 | −47 | −312 |
+| ev | stop 0.5 × ATR, 1:2 | 0.58 | 40.5% | 41.4% | −53 | −123 | −116 | −282 |
+| ev | stop 0.1 × ATR, 1:2 | 1.03 | 39.9% | 42.7% | −54 | −120 | −390 | −193 |
+
+- **The picks are better than chance:** all 108 setups beat random entries, by ₹20–330 per trade. 95 of them beat even the luckiest 5% of random draws.
+- **None makes money after costs**, in options or in futures.
+- **Finalists** (best 3 of each type, retested on 5 folds plus 5 independent paths): all fail "positive at 2× slippage", "CPCV paths" and "deflated Sharpe".
+  - The closest was `ev` stop 0.5 × ATR, 1:1.5: **+₹58 per trade** on the 5-fold test.
+  - But it was −₹13 at double slippage, and all 5 independent paths lost money. Not robust.
+- **Holdout not opened.** Cards stay PAPER, and the live model is unchanged (run `20261208-162849`).
+- Reports: `reports/index_frequency_study.md` (base) and `reports/index_frequency_study_ev.md`.
+
+**Why it fails:** a random option trade held for a few hours loses ₹180–400. Most of that is time decay, as this study prices it. The model's picks are typically ₹110–160 better than random, and about ₹300 better for the best setups: close, but not enough.
+
+### The one assumption we have not measured: decay during market hours
+The study charges **one full day of time decay per 6h15m session** (cautious). That is an assumption: our stored option data has only daily closes. Published studies point the other way:
+- S&P 500 options (Muravyev & Ni, *Journal of Financial Economics* 2020);
+- Nifty options 2017–2020 (*Journal of Futures Markets* 2024).
+
+Both find that option buyers lose overnight and do better during market hours. That suggests premiums lose less value intraday than this study charges.
+
+**How much it matters (report-only, `reports/index_decay_sensitivity.md`).** The base study's exact same trades, with the option money recomputed under three decay assumptions:
+
+| Decay charged per 6h15m session | Setups making money (of 54) | …also at 2× slippage | Best setup | Best: ₹ / trade (2× slippage) | Random entries, ₹ / trade |
+|---|---:|---:|---|---:|---:|
+| One full day (current, cautious) | 0 | 0 | stop 0.35 × ATR, 1:1, 0.56 / day | −41 (−111) | −313 |
+| Where Nifty's variance happens (66% of a day) | 6 | 2 | stop 0.5 × ATR, 1:2, 1.05 / day | +107 (+36) | −242 |
+| Clock time (26% of a day) | 29 | 19 | stop 0.5 × ATR, 1:2, 1.05 / day | **+347 (+276)** | −152 |
+
+- **With clock-time decay:** the 180-point stop with a 2× target would have made about ₹350 a trade at about 1 trade a day, on days it never trained on. It wins 46% where 40% is needed, and 71% of months are positive.
+- **What these numbers are not:**
+  - not a result;
+  - not on the trial ledger;
+  - no CPCV, deflated Sharpe or holdout was run;
+  - they do not pick the clock.
+- **What they do show:** whether this model pays depends on one measurable fact about Nifty options.
+- **The win rate** of that setup is about 46%, not 6–7 of 10, because a win is twice the size of a loss.
+
+How it will be settled was written down before the table above existed (`reports/index_decay_clock_plan.md`):
+- Measure the real intraday decay from NSE's daily option open and last-trade prices.
+- Use the measured value. If it is below one full day per session, re-run the whole study under it as one more variant: 54 more trials, the same gates, and the holdout still opened only once.
+
+### Measured (8 Dec 2026): premiums DO lose a full day of value per session
+You allowed the download.
+- **Data:** 601 daily NSE F&O files (Jul 2024–Dec 2026). From them, 4,800 near-the-money Nifty contract-days with 1–7 days to expiry, on 589 days.
+
+| Decay charged per session | Error predicting the open → close premium change (median, points per contract) | Same, on flat days |
+|---|---:|---:|
+| **One full day (the study's assumption)** | **+0.5** | +3.0 |
+| Two-thirds of a day | +6.0 | +8.7 |
+| Clock time | +13.2 | +15.5 |
+
+- **Best fit:** s* = 1.00, i.e. one full day per session.
+  - It is stable on busy contracts, on flat days, in 2025 and in 2026; 2024 alone gives 0.84.
+  - Recorded in `configs/iv_ratio.json` → `clock`.
+- **The cautious assumption was right.** The clock-time profits in the table above are not real, and the NO_GO for buying options stands.
+- If anything, buying is slightly worse than estimated: on flat days real premiums lose about 3 points more than the model says.
+
+### Files and commands
+| File | What it does |
+|---|---|
+| `src/labels/option_pricing.py` | Black–Scholes, IV ratio fit, decay-clock fit |
+| `src/model/bar_frequency.py` | The study, ledger, report and chart |
+| `src/labels/bar_labels.py`, `profiles.py` | Per-setup holding time; option money via Black–Scholes |
+| `src/model/bar_scorer.py`, `src/ops/live_index.py` | Live: trade-rate cut-off, one open trade, the setup's exit time |
+| `src/reports/signal_card.py` | Card: "Option idea" (strike, premium, premium at stop and at target) |
+
+Run a study variant (about 20 minutes, adds 54 trials):
+```powershell
+.venv\Scripts\python.exe -m src.model.bar_model --study frequency --variant base
+```
+Re-measure the intraday decay (download, then fit):
+```powershell
+.venv\Scripts\python.exe src\data\download_free.py --only fo-ohlc
+```
+```powershell
+.venv\Scripts\python.exe -m src.labels.option_pricing --clock
+```
+
+---
+
+## Part 2H: Selling options instead of buying (8 Dec 2026) — **GO**: the model signals drop PAPER
+
+**In one line:** buying options loses because a premium loses a full day of value every session (measured in Part 2G). The seller collects that loss. Selling, priced against real NSE premiums, passes every gate, including the one-time final exam and a real-price check.
+
+### Fixed before any selling number was trusted
+| Fix | Problem | Effect |
+|---|---|---|
+| VIX adjustment | Weekly premiums move more than India VIX. The old pricing was 11% too high at VIX ≤ 12 and 21% too low above 20 | Bias by VIX level is now −8% to +5% on data not used to fit it |
+| Decay by days to expiry | One full day per session overstated what a seller earns with 1–2 days left (by 7.4 pts a unit with 1 day left) | Measured shares 0.72, 0.89, 1.02, 1.29, 1.63, 1.04, 1.14 (1–7 days). Real open→last seller profit is now matched within ±2.5 pts in every expiry and VIX bucket |
+| VIX data bug | 171 days (Jan–Sep 2016, 1 Mar 2021) stored VIX as 0.15 instead of 15. A stopped-out sold option "lost" only the brokerage | Fixed where the data is loaded (live uses the same function). Features were rebuilt. Buying can only look worse |
+| Luck test (deflated Sharpe) | The old hurdle came from the spread of ALL trials' results. Mixing losing buy trials with sell trials made it a daily Sharpe of 0.21 (≈ 3.4 a year), which nothing realistic passes | Now the standard question: could the best of N no-edge trials look this good by luck? For 288 trials that is ≈ 0.07 daily. The old number is still shown. Changed before `sell_v2` ran |
+
+### Results on dev days (2016 → Oct 2024, out of fold)
+Every design was written down before it ran (`reports/index_sell_variant_plan.md`, `reports/index_open_sell_plan.md`). All 288 setups ever tried count in the luck test.
+
+| Study | Best setup | Trades/day | Won | ₹/trade | 2× slippage | Paths positive | Luck test | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `sell` (old pricing) | stop 0.5 × ATR, 2:1 | 1.04 | 55.0% | +307 | +237 | 5/5 | old form 0.00 | NO_GO |
+| `sell_v2` (fixed pricing, VIX bug still in) | stop 0.5 × ATR, 2:1 | 0.95 | 54.2% | +256 | +186 | 5/5 | 0.56 | NO_GO |
+| **`sell_v3`** (VIX bug fixed) | **stop 0.5 × ATR, 2:1, ~1 a day** | 0.98 | 55.0% | **+395** | +325 | 5/5 | **0.956** | **GO_MODEL** |
+| **`open_sell` straddle** (no model) | **sell ATM call + put at 09:25, stop 0.5 × ATR per leg, 2:1, out by 15:10** | 1 (not on expiry day) | 72.5% | **+623** | +493 | 5/6 | **1.000** | **GO** (report only, see below) |
+| `open_sell`, model picks put or call at 09:25 | stop 0.35 × ATR, 2:1 | 1 | 51.7% | +365 | +300 | — | — | not a finalist; no better than a random pick |
+
+### The final exam (Oct 2024 → Dec 2026, never seen before; opened once per study)
+| 1 lot | `sell_v3` model (live) | Straddle, no model |
+|---|---:|---:|
+| Trades | 538 (1.0 a day) | 422 (every non-expiry day) |
+| Won | 57% | 70% |
+| ₹/trade, model prices | +450 | +573 |
+| **₹/trade, real NSE premiums** | **+550** (437 option trades; the 101 expiry-day trades are futures, +203) | **+580** |
+| Total over 27 months | +₹2.42 lakh | +₹2.42 lakh |
+| Worst drop from a peak | −₹60.7k | −₹35.6k |
+| Worst trade / worst day | −₹16.0k / −₹22.0k | −₹12.1k / −₹12.1k |
+| Worst month | −₹34.8k (Nov 2024) | −₹22.9k (Apr 2025) |
+| Months positive | 18 of 27 | 24 of 27 |
+| Longest losing run | 6 trades | 4 days |
+
+**Real-price check:**
+- **How it works:** NSE's daily option files give each contract's real opening and last-traded premium.
+  - Each trade is re-priced with the real/model ratio for that contract at the open and at the close.
+  - The ratio is interpolated through the day, with the same charges and slippage.
+- **Coverage:** 100% of trades.
+- **Accuracy:** the model's own prices are reproduced exactly.
+
+### What the money really is (plain)
+**Mostly it is the time decay a seller collects between the morning and 15:10, not a forecast of direction.**
+- The `sell_v3` model trained on *shuffled* outcomes still made +₹167 a trade.
+- At 09:25 the model's put/call pick was no better than a coin.
+- The model adds roughly ₹230 a trade over its shuffled twin on dev days.
+
+**It depends on the regime:**
+- The straddle lost a little in 2017 and 2018 (low VIX, monthly expiries only). It made money every year from 2019, when weekly options began.
+- Below VIX ≈ 11 selling loses.
+- The first block of the test (2016–17) was the straddle's only losing one.
+
+**Risks:**
+- **Margin:** about ₹2 lakh a lot for one sold option, and more for a straddle. Check the broker's calculator.
+- **Gaps:** a gap past the stop costs more than the stop.
+- **Rare tail days:** these can exceed anything in the test.
+- **The market:** SEBI's study found most individual F&O traders lose money.
+- **Not advice:** this is a tested strategy description, not personal advice.
+
+### What changed live
+- `models/index/gate_status.json` → **GO_MODEL**: run `20261208-233055`, `sell_v3`, stop 0.5 × ATR, target 2× stop, about 1 signal a day, one trade at a time. **Model cards no longer carry PAPER.**
+- `configs/index.yaml`: `option_dir: sell`, `option_time: measured`.
+- **Card wording:**
+  - "Option idea: SELL 24500 CE ≈ ₹179 premium received; buy it back at ≈ ₹272 if the stop hits, ≈ ₹62 at target";
+  - exits use the index levels on the card;
+  - margin and gap warning;
+  - on expiry day the tested trade is futures.
+- **Two books, as you decided earlier (restored 9 Dec 2026):**
+  - **The trader's slot follows his taps.** Skipped, no tap by the next signal, or Exited frees it, and the next signal is sent. Took it holds it until his trade's stop, target or 15:10.
+  - **The system's own paper book is the tested list:** one trade at a time, every signal followed whatever he taps.
+  - **Extra cards** that arrive while the system's paper trade is still open are marked as outside the tested list. In the final exam such extras won 58% and made +₹263 a trade, vs +₹450 for the tested list.
+  - **Where they are compared:** the end-of-day report, weekly card and dashboard show both books side by side.
+  - **Example:** a dry replay of 6 Nov 2026 sent 3 cards (one extra), and all three hit their stops on a strong up day. Taking every card stacks losses on such days.
+- **More cards for the trader (9 Dec 2026, your call: "the trader is the one taking the trade"):**
+  - **Why:** the model makes about 3.4 picks a day and the old cap of 4 was reached on 86% of signal days. The "about 1 a day" figure is the tested one-at-a-time list, not the number of picks. On 9 Dec the system started at 10:17 (late), 3 of the 4 picks came before that, so only one card reached Telegram.
+  - **Now (your rule, same evening):** the tested list is unchanged: the model's first 4 picks of the day feed the system's paper book. Telegram gets **every** pick the model makes (30-minute gap per side still applies), and the daily limit is **8 trades TAKEN** (Took it, or Took it then Exited). Skipped, untapped and held cards don't count (`trader_max_taken_per_day: 8` in `configs/index.yaml`).
+  - **By pick of the day** (final exam): picks 1–4 won 58%, +₹292 a trade; picks 5–8 won 55%, +₹107; **picks 9 and later won 52% and lost ₹79 a trade** (−₹149 if fills are twice as bad). The model went past 8 picks on 289 of 538 days (up to 12 in a day). Cards from the 9th pick carry a warning with these numbers; you chose to receive them.
+  - **The honest numbers** (final-exam period, frozen live model, descriptive only):
+
+    | Daily cap | Extra picks a day | Won | ₹ a trade | ₹ at 2× slippage |
+    |---|---|---|---|---|
+    | 6 | 1.45 | 55% | +131 | +60 |
+    | **8 (chosen)** | 2.71 | 55% | **+107** | +37 |
+    | no cap | 3.94 | 54% | +49 | −21 |
+
+    Extra picks get weaker through the day (11:00 and 12:00 picks made money, 13:00 and 14:00 lost), so there is no "no cap". Cards beyond the 4th say so, with these numbers: much thinner than the +₹450 of the tested list.
+  - On 9 Dec this would have sent 4 more BUY cards (11:15, 11:50, 12:20, 12:50); none reached its stop or target (index +15, −33, −4, −18 pts at 15:10).
+- **Fixed on the first live day (9 Dec 2026):**
+  - **Late start:** if the system starts after 09:20, it fetches the day's finished candles first; signals from before it was ready go to the paper book only.
+  - **Restart:** a silent replay after a restart records a card as sent only if Telegram really got it.
+  - **False "feed silent" restart:** on Windows the heartbeat file can be busy for an instant; that one failed read restarted a healthy feed at 13:39. It now keeps the last good reading.
+  - **Feed hung after 15:31,** so close and the end-of-day report did not run until 18:52. The feed no longer waits on a stuck connection, and the daemon stops a feed still running 10 minutes after the close.
+  - **Duplicate end-of-day message:** the job list was saved from an old copy, so close and EOD ran twice. It now re-reads before saving.
+  - **Weekly check:** the Saturday retrain of the old index model writes its own file and can no longer overwrite the selling model's GO status.
+- **Weekly scorecard:** it now scores model signals on the sold option, as tested. The journal records VIX and days to expiry at the signal and VIX at the exit. Expiry-day signals are scored as futures, as in the study. Before this it scored every signal as futures, which would have mismatched the test.
+- **Dry replay of 6 Nov 2026** (no Telegram): 2 SELL cards at 09:25 and 09:55. Both hit their stops on a +494 point trend day. That is what the losing side looks like.
+- **The straddle is NOT wired live.**
+  - The rule written before its result says `sell_v3` stays the live candidate, and `open_sell` is report-only (choosing by final-exam score would be cherry-picking).
+  - On dev days alone the straddle was already stronger (luck test 1.000 vs 0.956, daily Sharpe 0.34 vs 0.11).
+  - Switching to it needs its own two-leg card and tracker. It is your call.
+
+### Files and commands
+| File | What it does |
+|---|---|
+| `src/model/bar_frequency.py` | Studies, ledger, luck test (both forms), report |
+| `src/model/open_sell.py` | One-trade-a-day study at 09:25 and the real-price check |
+| `src/backtest/metrics.py` | `dsr_null` (luck hurdle for N trials) next to the old `dsr` |
+| `src/features/index_intraday.py` | `vix_units`: the VIX fraction fix |
+| `reports/index_frequency_study_sell_v3.md`, `reports/index_open_sell_study.md` | The two GO reports |
+
+```powershell
+.venv\Scripts\python.exe -m src.model.bar_model --study frequency --variant sell_v3 --option-dir sell --option-time measured
+```
+```powershell
+.venv\Scripts\python.exe -m src.model.open_sell
+```
 
 ---
 

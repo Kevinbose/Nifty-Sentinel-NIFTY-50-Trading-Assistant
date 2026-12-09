@@ -18,6 +18,7 @@ import pandas as pd
 
 from ..backtest.costs import CostModel
 from ..strategy.base import hm_to_min, minutes_of_day
+from .option_pricing import SESSION_OPEN_MIN, option_prices, sell_prices
 
 
 def resolve_path(side: int, entry: float, stop: float, target: float | None,
@@ -45,7 +46,16 @@ def resolve_path(side: int, entry: float, stop: float, target: float | None,
 
 
 class FnoCosts:
-    """Per-trade rupee costs for 1+ lots of Nifty futures, and an ATM-option approximation."""
+    """Per-trade rupee costs for 1+ lots of Nifty futures, and the ATM option a signal would buy.
+
+    Option P&L (instrument.option_model):
+      bs     (default) Black-Scholes repricing of the ATM call/put at entry and exit, IV = fitted
+             ratio x India VIX at each moment (src/labels/option_pricing.py, configs/iv_ratio.json)
+      linear (old)     premium change = 0.5 x index move - time decay (kept for comparison)
+    instrument.option_dir: buy (default; call for BUY, put for SELL) or sell (put for BUY, call for
+    SELL: collects time decay), with instrument.option_wing_pts > 0 buying a protective option that
+    far out of the money (credit spread, capped worst case).
+    """
 
     def __init__(self, cfg: dict):
         ins = cfg["instrument"]
@@ -57,6 +67,11 @@ class FnoCosts:
         self.delta = float(ins["opt_delta"])
         self.min_dte = int(ins["opt_min_dte"])
         self.day_min = float(ins["trading_minutes"])
+        self.option_model = str(ins.get("option_model", "bs"))
+        self.option_time = str(ins.get("option_time", "session"))
+        self.option_itm = float(ins.get("option_itm_pts", 0.0))
+        self.option_dir = str(ins.get("option_dir", "buy"))
+        self.option_wing = float(ins.get("option_wing_pts", 0.0) or 0.0)
 
     def futures(self, side: int, entry: float, exit_px: float, slip_mult: float = 1.0) -> dict:
         q = self.lot
@@ -68,23 +83,57 @@ class FnoCosts:
 
     @staticmethod
     def atm_premium(spot: float, vix: float, dte_days: float) -> float:
-        """Brenner-Subrahmanyam: ATM premium ~ 0.4 * S * sigma * sqrt(T)."""
+        """Brenner-Subrahmanyam: ATM premium ~ 0.4 * S * sigma * sqrt(T) (old quick estimate)."""
         return 0.4 * spot * (vix / 100.0) * math.sqrt(max(dte_days, 0.25) / 365.0)
 
+    def _option_parts(self, side, entry, exit_px, vix0, vix1, dte, m0, m1):
+        side, entry, exit_px, vix0, vix1, dte, m0, m1 = (
+            np.asarray(x, dtype=float) for x in (side, entry, exit_px, vix0, vix1, dte, m0, m1))
+        ok = np.isfinite(vix0) & np.isfinite(dte) & (dte >= self.min_dte)
+        v0 = np.where(ok, vix0, 15.0)
+        v1 = np.where(np.isfinite(vix1), vix1, v0)
+        d = np.where(ok, dte, 5.0)
+        q = self.lot
+        if self.option_dir == "sell":
+            _, p0, p1, w0, w1 = sell_prices(side, entry, exit_px, v0, v1, d, m0, m1, self.option_time, self.option_wing)
+            gross = (p0 - p1) + (w1 - w0)
+            ch = np.asarray(self.opt.charges(p1 * q, p0 * q)["total"], dtype=float)
+            if self.option_wing > 0:
+                ch = ch + np.asarray(self.opt.charges(w0 * q, w1 * q)["total"], dtype=float)
+            return ok, gross, p0, ch, (2 if self.option_wing > 0 else 1)
+        if self.option_model == "linear":
+            p0 = 0.4 * entry * (v0 / 100.0) * np.sqrt(np.maximum(d, 0.25) / 365.0)
+            held = np.maximum(m1 - m0, 0.0) / self.day_min
+            theta = p0 * (1 - np.sqrt(np.maximum(d - held, 0.25) / np.maximum(d, 0.25)))
+            p1 = np.maximum(p0 + self.delta * side * (exit_px - entry) - theta, 0.05)
+        else:
+            _, p0, p1 = option_prices(side, entry, exit_px, v0, v1, d, m0, m1, self.option_time, self.option_itm)
+        ch = np.asarray(self.opt.charges(p0 * q, p1 * q)["total"], dtype=float)
+        return ok, p1 - p0, p0, ch, 1
+
+    def option_net(self, side, entry, exit_px, vix0, vix1, dte, m0, m1, slip_mult: float = 1.0):
+        """Vectorised. Rupee net of buying the ATM option (call for side +1, put for -1) at `entry`
+        (m0 minutes after 09:15, VIX vix0) and selling it at `exit_px` (m1, VIX vix1), after charges
+        and slippage. NaN where VIX/DTE are unknown or on expiry day (dte < opt_min_dte).
+        Returns (net_rs, premium_at_entry)."""
+        ok, gross, p0, ch, legs = self._option_parts(side, entry, exit_px, vix0, vix1, dte, m0, m1)
+        q = self.lot
+        net = gross * q - ch - 2 * legs * self.opt_slip * slip_mult * q
+        return np.where(ok, net, np.nan), np.where(ok, p0, np.nan)
+
     def option(self, side: int, entry: float, exit_px: float, vix: float, dte: float,
-               minutes_held: float, slip_mult: float = 1.0) -> dict:
-        """Buy an ATM call (long) / put (short), sell it at the exit. Premium change =
-        delta x index move - time decay over the holding period. NaN on/after expiry day."""
+               minutes_held: float, slip_mult: float = 1.0, vix_exit: float | None = None,
+               minute_entry: float = 0.0) -> dict:
+        """Scalar version of `option_net` (same maths). minute_entry = minutes after 09:15."""
         if not np.isfinite(vix) or not np.isfinite(dte) or dte < self.min_dte:
             return {"gross_rs": np.nan, "cost_rs": np.nan, "net_rs": np.nan, "premium": np.nan}
-        p0 = self.atm_premium(entry, vix, dte)
-        held_days = minutes_held / self.day_min
-        theta = p0 * (1 - math.sqrt(max(dte - held_days, 0.25) / max(dte, 0.25)))
-        p1 = max(p0 + self.delta * side * (exit_px - entry) - theta, 0.05)
+        v1 = vix if vix_exit is None or not np.isfinite(vix_exit) else vix_exit
+        _, g, p0, ch, legs = self._option_parts(side, entry, exit_px, vix, v1, dte, minute_entry,
+                                                minute_entry + minutes_held)
+        g, p0, ch = float(np.ravel(g)[0]), float(np.ravel(p0)[0]), float(np.ravel(ch)[0])
         q = self.lot
-        ch = float(self.opt.charges(p0 * q, p1 * q)["total"])
-        slip = 2 * self.opt_slip * slip_mult * q
-        gross = (p1 - p0) * q
+        slip = 2 * legs * self.opt_slip * slip_mult * q
+        gross = g * q
         return {"gross_rs": gross, "cost_rs": ch + slip, "net_rs": gross - ch - slip, "premium": p0}
 
 
@@ -130,7 +179,8 @@ def label_profiles(signals: pd.DataFrame, bars: pd.DataFrame, cfg: dict, slip_mu
             x = e + res["offset"]
             mins = float(be_min[x] - bs_min[e])
             fut = costs.futures(side, entry, res["exit_px"], slip_mult)
-            opt = costs.option(side, entry, res["exit_px"], vix[e], dte[e], mins, slip_mult)
+            opt = costs.option(side, entry, res["exit_px"], vix[int(ri)], dte[e], mins, slip_mult,
+                               vix_exit=vix[x], minute_entry=float(bs_min[e] - SESSION_OPEN_MIN))
             rec.update({f"{name}_reason": res["reason"], f"{name}_exit_price": res["exit_px"],
                         f"{name}_exit_time": b["bar_end"].iloc[x], f"{name}_bars": res["offset"] + 1,
                         f"{name}_pts": side * (res["exit_px"] - entry),

@@ -1,0 +1,175 @@
+{
+  "buckets": [
+    [
+      1,
+      1,
+      1.1001
+    ],
+    [
+      2,
+      2,
+      1.0001
+    ],
+    [
+      3,
+      3,
+      1.0004
+    ],
+    [
+      4,
+      4,
+      0.8187
+    ],
+    [
+      5,
+      5,
+      0.8706
+    ],
+    [
+      6,
+      6,
+      0.8896
+    ],
+    [
+      7,
+      7,
+      0.9077
+    ],
+    [
+      8,
+      14,
+      0.9218
+    ],
+    [
+      15,
+      31,
+      0.9384
+    ],
+    [
+      32,
+      400,
+      0.9452
+    ]
+  ],
+  "vix_elasticity": [
+    [
+      1,
+      7,
+      0.3488
+    ],
+    [
+      8,
+      400,
+      0.1028
+    ]
+  ],
+  "vix_clip": [
+    9.0,
+    35.0
+  ],
+  "source": "NSE F&O bhavcopy, NIFTY ATM closes: IV = ratio(days to expiry) x VIX x (VIX/14)^vix_elasticity",
+  "period": [
+    "2024-07-08",
+    "2026-12-07"
+  ],
+  "rows": 5970,
+  "out_of_sample_check": {
+    "atm_rows": 2977,
+    "days": 300,
+    "level_bias_%_by_vix_weeklies": {
+      "(0, 12]": 4.7,
+      "(12, 14]": -1.2,
+      "(14, 16]": 2.6,
+      "(16, 20]": 4.2,
+      "(20, 999]": -8.0
+    },
+    "level_median_abs_err_%": 7.1,
+    "level_median_abs_err_%_dte_le7": 12.6,
+    "level_bias_%": 1.1,
+    "next_day_pairs": 2839,
+    "next_day_corr_bs": 0.971,
+    "next_day_corr_linear": 0.931,
+    "all_n": 2839,
+    "all_mae_pts_bs": 14.4,
+    "all_bias_pts_bs": 0.1,
+    "all_mae_pts_linear": 20.2,
+    "all_bias_pts_linear": -7.7,
+    "move_lt_60_n": 707,
+    "move_lt_60_mae_pts_bs": 11.8,
+    "move_lt_60_bias_pts_bs": -0.4,
+    "move_lt_60_mae_pts_linear": 12.5,
+    "move_lt_60_bias_pts_linear": 3.3,
+    "big_in_favour_ge_120_n": 727,
+    "big_in_favour_ge_120_mae_pts_bs": 18.5,
+    "big_in_favour_ge_120_bias_pts_bs": 4.8,
+    "big_in_favour_ge_120_mae_pts_linear": 25.9,
+    "big_in_favour_ge_120_bias_pts_linear": -16.5,
+    "big_against_ge_120_n": 726,
+    "big_against_ge_120_mae_pts_bs": 14.9,
+    "big_against_ge_120_bias_pts_bs": -5.5,
+    "big_against_ge_120_mae_pts_linear": 30.5,
+    "big_against_ge_120_bias_pts_linear": -27.7
+  },
+  "clock": {
+    "session_share": 1.0,
+    "rows": 4800,
+    "days": 589,
+    "period": [
+      "2024-07-08",
+      "2026-12-07"
+    ],
+    "price_checks": {
+      "session": {
+        "s": 1.0,
+        "bias_pts": 0.12,
+        "bias_pts_flat_days": 2.69
+      },
+      "variance": {
+        "s": 0.66,
+        "bias_pts": 5.57,
+        "bias_pts_flat_days": 7.71
+      },
+      "calendar": {
+        "s": 0.26,
+        "bias_pts": 12.68,
+        "bias_pts_flat_days": 14.39
+      },
+      "measured": {
+        "s": 1.0,
+        "bias_pts": 0.12,
+        "bias_pts_flat_days": 2.69
+      }
+    },
+    "by_dte": {
+      "1": {
+        "n": 904,
+        "s": 0.72
+      },
+      "2": {
+        "n": 488,
+        "s": 0.892
+      },
+      "3": {
+        "n": 496,
+        "s": 1.021
+      },
+      "4": {
+        "n": 496,
+        "s": 1.286
+      },
+      "5": {
+        "n": 536,
+        "s": 1.631
+      },
+      "6": {
+        "n": 944,
+        "s": 1.038
+      },
+      "7": {
+        "n": 936,
+        "s": 1.136
+      }
+    },
+    "flat_days": 76
+  }
+}

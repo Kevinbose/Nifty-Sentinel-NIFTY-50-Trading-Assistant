@@ -73,6 +73,8 @@ RULE_HELP = {
     "Gap and go": "Market opens far from yesterday's close and keeps moving that way.",
     "Gap fill": "Market opens far from yesterday's close and starts moving back toward it.",
     "Opening drive": "A strong one-way move straight from the opening bell.",
+    "Model signal": "The trained model scored this 5-minute candle (trend on 5-min/15-min/1-hour charts, candle "
+                    "patterns, levels, breadth, VIX, expiry) and judged a trade likely to beat its costs.",
 }
 TYPE_LABEL = {"kit": "🌅 Morning kit", "signal": "📣 Signal", "trade_entry": "▶️ Entry", "trade_target": "🎯 Target",
               "trade_stop": "🛑 Stop", "trade_time_exit": "⏰ Time exit", "trade_cancel": "↩️ Cancelled",
@@ -111,14 +113,14 @@ def fmt_pts(v, plus=True) -> str:
 
 def rule_name(r: str) -> str:
     from src.reports.signal_card import reasons_cfg
-    return reasons_cfg()["rule_names"].get(r, r)
+    return "Model signal" if r == "model" else reasons_cfg()["rule_names"].get(r, r)
 
 
 def paper_banner() -> None:
     g = D.gate()
     if g.get("paper", True):
-        warnbox("🧪 <b>Practice mode (PAPER).</b> The buy/sell ideas shown here have <b>not</b> made money after "
-                "costs in the 10-year test. They are for watching and learning, not for real money. "
+        warnbox("🧪 <b>Practice mode (PAPER).</b> The model's buy/sell ideas have <b>not</b> passed the money-after-costs "
+                "tests yet. They are for watching and learning, not for real money. "
                 "Market summaries, levels and alerts are still useful.")
 
 
@@ -200,9 +202,11 @@ def page_today(source: str, day: str | None) -> None:
     c3.markdown(kpi("Fear index (VIX)", f"{vix:.2f}" if vix else "–",
                     f"{'▲' if vchg >= 0 else '▼'} {abs(vchg):.1f}% since open" if np.isfinite(vchg) else "",
                     "down" if np.isfinite(vchg) and vchg > 3 else ""), unsafe_allow_html=True)
-    pts = sum((s.get("pts") or 0) for s in sent if s.get("pts") is not None)
-    c4.markdown(kpi("Signals today", f"{len(sent)} sent", f"{len(sigs) - len(sent)} more seen but not sent · "
-                    f"{pts:+,.0f} pts before costs"), unsafe_allow_html=True)
+    sysb = [s for s in sigs if s.get("system", True)]
+    pts = sum((s.get("pts") or 0) for s in sysb if s.get("pts") is not None and np.isfinite(s.get("pts")))
+    took = sum(1 for s in sent if s.get("decision") == "Took it")
+    c4.markdown(kpi("Signals today", f"{len(sent)} sent to you", f"you took {took} · system's paper book: "
+                    f"{len(sysb)} signal(s), {pts:+,.0f} pts before costs"), unsafe_allow_html=True)
 
     section("Price chart (each candle = 5 minutes)")
     explain("Green candle = price rose in those 5 minutes, red = fell. The blue line is the day's average price "
@@ -213,28 +217,32 @@ def page_today(source: str, day: str | None) -> None:
     default = [k for k in ("prev_high", "prev_low", "prev_close", "cpr_tc", "cpr_bc") if k in levels]
     opts = [k for k in C.LEVEL_STYLE if k in levels]
     chosen = st.multiselect("Lines to show", opts, default=default, format_func=lambda k: C.LEVEL_STYLE[k][0])
-    st.plotly_chart(C.price_chart(t, levels, sigs, chosen), use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(C.price_chart(t, levels, sigs, chosen), width="stretch", config={"displayModeBar": False})
 
     a, bcol = st.columns(2)
     with a:
         section("How many Nifty stocks are rising with the market?")
-        st.plotly_chart(C.breadth_chart(t), use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(C.breadth_chart(t), width="stretch", config={"displayModeBar": False})
         st.caption("Above 50% = most big companies are trading above their own average today (broad buying). "
                    "Below 50% = broad selling.")
     with bcol:
         section("Fear index (India VIX) during the day")
-        st.plotly_chart(C.vix_chart(t), use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(C.vix_chart(t), width="stretch", config={"displayModeBar": False})
         st.caption("VIX rising = traders expect bigger swings (more fear). Falling = calmer market.")
 
     section("Signals")
     if not sigs:
-        st.caption("No strategy fired today.")
+        st.caption("The model found no trade worth its costs today.")
     def card(s: dict) -> None:
         buy = s["side"] > 0
         oc = (s.get("outcome") or "open").replace("_", " ")
         tags = (f'<span class="tag {"buy" if buy else "sell"}">{"BUY" if buy else "SELL"}</span>'
                 + ('<span class="tag paper">PAPER</span>' if s.get("paper", True) else "")
-                + ("" if s.get("sent") else '<span class="tag grey">not sent</span>'))
+                + ("" if s.get("sent") else '<span class="tag grey">not sent</span>')
+                + (f'<span class="tag grey">you: {html.escape(str(s["decision"]))}</span>'
+                   if s.get("sent") and s.get("decision") else "")
+                + (f'<span class="tag grey">confidence {s["p"] * 100:.0f}%</span>'
+                   if isinstance(s.get("p"), (int, float)) and np.isfinite(s["p"]) else ""))
         why = "".join(f"<li>{html.escape(w)}</li>" for w in s.get("why", [])[:3])
         entry = s.get("entry") or s.get("ref_entry")
         st.markdown(
@@ -247,13 +255,24 @@ def page_today(source: str, day: str | None) -> None:
             + f'</div>' + (f'<ul style="margin:6px 0 0 0">{why}</ul>' if why else "") + '</div>',
             unsafe_allow_html=True)
 
-    for s in [x for x in sigs if x.get("sent")]:
+    st.markdown("**Your trades** — the cards Telegram sent you and what you tapped")
+    explain("The Telegram slot follows your taps: <b>Skipped</b> frees it at once, <b>Took it</b> holds later "
+            "signals until you tap <b>Exited</b> or the trade hits its stop/target/time exit. No tap by the time the "
+            "next signal comes counts as Skipped.")
+    mine = [x for x in sigs if x.get("sent")]
+    if not mine:
+        st.caption("No cards sent to you today.")
+    for s in mine:
         card(s)
-    unsent = [x for x in sigs if not x.get("sent")]
-    if unsent:
-        with st.expander(f"Seen but not sent ({len(unsent)}) — limit of 3 a day / one trade open at a time"):
-            for s in unsent:
-                card(s)
+    st.markdown("**System's paper trades** — every signal the model found, sent or held, scored on its own")
+    held = [x for x in sigs if not x.get("sent")]
+    if sigs:
+        wins = sum(1 for x in sigs if x.get("outcome") == "target")
+        st.caption(f"{len(sigs)} signal(s): {wins} hit target · {pts:+,.0f} index pts before costs. "
+                   f"{len(held)} were held back from Telegram.")
+    with st.expander(f"Show all {len(sigs)} paper trades"):
+        for s in sigs:
+            card(s)
 
     section("Alerts sent today")
     recs = [r for r in b["outbox"] if r.get("type") != "digest"]
@@ -265,7 +284,7 @@ def page_today(source: str, day: str | None) -> None:
                             "Delivered": {"sent": "✅ sent", "dry": "🧪 test mode", "digested": "📦 in summary",
                                           "pending": "⏳ retrying", "suppressed": "🔕 muted"}.get(r.get("status"), r.get("status"))}
                            for r in recs])
-        st.dataframe(df, hide_index=True, use_container_width=True,
+        st.dataframe(df, hide_index=True, width="stretch",
                      column_config={"Message": st.column_config.TextColumn(width="large")})
     else:
         st.caption("No alerts yet.")
@@ -314,7 +333,7 @@ def page_kit(source: str, day: str | None) -> None:
         df = pd.DataFrame([{"Level": LEVEL_NAMES.get(n, n), "Price": f"{v:,.0f}", "Distance": f"{v - pc_:+,.0f}",
                             "Where": "▲ above" if v - pc_ >= 1 else "▼ below" if v - pc_ <= -1 else "● at close"}
                            for n, v in lv if abs(v - k["prev_close"]) <= 3 * k["atr"]])
-        st.dataframe(df, hide_index=True, use_container_width=True, height=min(38 * (len(df) + 1), 640),
+        st.dataframe(df, hide_index=True, width="stretch", height=min(38 * (len(df) + 1), 640),
                      column_config={"Price": st.column_config.TextColumn(), "Distance": st.column_config.TextColumn()})
     with r:
         section("World markets (last close)")
@@ -322,7 +341,7 @@ def page_kit(source: str, day: str | None) -> None:
              ("Hong Kong – Hang Seng", c.get("HANGSENG_ret")), ("Dollar vs Rupee", c.get("USDINR_ret")),
              ("Crude oil (Brent)", c.get("BRENT_ret")), ("US Dollar index", c.get("DXY_ret"))]
         st.dataframe(pd.DataFrame([{"Market": n, "Change": pct(v, 2)} for n, v in g]), hide_index=True,
-                     use_container_width=True)
+                     width="stretch")
         st.caption("Big falls abroad overnight often mean Nifty opens lower, and vice versa.")
         section("Options market (F&O)")
         from src.reports.premarket import BUILDUP
@@ -338,7 +357,7 @@ def page_kit(source: str, day: str | None) -> None:
         dte = c.get("days_to_expiry")
         rows.append({"Item": "Next expiry", "Value": f"{k.get('expiry') or '?'}" + (f" ({int(dte)} day{'s' if int(dte) != 1 else ''} away)" if dte is not None else ""),
                      "Meaning": "expiry day = faster, riskier moves" if dte == 0 else ""})
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                      column_config={"Meaning": st.column_config.TextColumn(width="large")})
     for ev in k.get("events") or []:
         warnbox(f"📅 <b>{html.escape(ev['name'])}</b> today ({html.escape(ev.get('impact', ''))} impact)")
@@ -373,10 +392,10 @@ def page_signals(source: str) -> None:
     l, r = st.columns([2, 1])
     with l:
         section("Running total, after costs")
-        st.plotly_chart(C.cumulative_chart(done), use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(C.cumulative_chart(done), width="stretch", config={"displayModeBar": False})
     with r:
         section("How signals ended")
-        st.plotly_chart(C.outcome_bars(done["outcome"].value_counts().to_dict()), use_container_width=True,
+        st.plotly_chart(C.outcome_bars(done["outcome"].value_counts().to_dict()), width="stretch",
                         config={"displayModeBar": False})
         st.caption("Target = hit the profit level. Stop = hit the loss limit. Time exit = closed at 15:10.")
     section("All signals")
@@ -387,7 +406,7 @@ def page_signals(source: str) -> None:
         "Sent?": np.where(show["sent"], "Yes", "No – " + show["skip_reason"].astype(str).replace("None", "")),
         "Entry": show["entry"], "Result": show["outcome"].astype(str).str.replace("_", " "),
         "Points": show["pts"], "After costs": show["net_pts"], "Why": show.get("why", "")})
-    st.dataframe(tbl, hide_index=True, use_container_width=True,
+    st.dataframe(tbl, hide_index=True, width="stretch",
                  column_config={"Entry": st.column_config.NumberColumn(format="%.0f"),
                                 "Points": st.column_config.NumberColumn(format="%+.0f"),
                                 "After costs": st.column_config.NumberColumn(format="%+.1f"),
@@ -419,7 +438,7 @@ def page_reports(source: str, day: str | None) -> None:
                          "Strategy": rule_name(s["rule"]), "Sent?": "Yes" if s.get("sent") else "No",
                          "Result": str(s.get("outcome", "")).replace("_", " "), "Points": s.get("pts"),
                          "Why": " · ".join(s.get("why", []))} for s in e["signals"]]
-                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                              column_config={"Points": st.column_config.NumberColumn(format="%+.0f"),
                                             "Why": st.column_config.TextColumn(width="large")})
     with t2:
@@ -459,11 +478,11 @@ def page_research() -> None:
     l, r = st.columns(2)
     with l:
         section("Average points per trade")
-        st.plotly_chart(C.rules_net_chart(d), use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(C.rules_net_chart(d), width="stretch", config={"displayModeBar": False})
         st.caption("Light bar = before costs (≈ 0 for every strategy). Dark bar = after costs (all negative).")
     with r:
         section("Won vs needed to break even")
-        st.plotly_chart(C.win_vs_needed_chart(d), use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(C.win_vs_needed_chart(d), width="stretch", config={"displayModeBar": False})
         st.caption("● blue = how often it won. ◇ = how often it needed to win to break even. "
                    "Blue to the left of ◇ means it loses money over time.")
     section("Full table")
@@ -471,7 +490,7 @@ def page_research() -> None:
                     "opt_rs_per_lot"]].rename(columns={
         "rule": "Strategy", "n": "Trades", "win_%": "Won %", "breakeven_%": "Needed %", "avg_win_pts": "Avg win (pts)",
         "avg_loss_pts": "Avg loss (pts)", "gross_pts": "Before costs", "net_pts": "After costs",
-        "opt_rs_per_lot": "Option buyer ₹/lot (approx.)"}), hide_index=True, use_container_width=True,
+        "opt_rs_per_lot": "Option buyer ₹/lot (approx.)"}), hide_index=True, width="stretch",
         column_config={c_: st.column_config.NumberColumn(format="%.1f") for c_ in
                        ["Won %", "Needed %", "Avg win (pts)", "Avg loss (pts)", "Before costs", "After costs"]}
         | {"Option buyer ₹/lot (approx.)": st.column_config.NumberColumn(format="%.0f")})
@@ -492,10 +511,10 @@ def page_health(day: str | None) -> None:
     icon = {"done": "✅ done", "running": "⏳ running", "failed": "❌ failed", "pending": "⌛ waiting"}
     st.dataframe(pd.DataFrame([{"Job": v, "Status": icon.get(js.get(k, {}).get("status", "pending"), "?"),
                                 "When": js.get(k, {}).get("at", ""), "Note": js.get(k, {}).get("result") or js.get(k, {}).get("error", "")}
-                               for k, v in names.items()]), hide_index=True, use_container_width=True)
+                               for k, v in names.items()]), hide_index=True, width="stretch")
     section("Data last updated")
     st.dataframe(pd.DataFrame([{"Data": k, "Up to": v} for k, v in D.data_freshness().items()]),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
     load_env()
     mode = os.environ.get("NOTIFY_MODE") or "live (default when Telegram is set)"
     g = D.gate()
@@ -503,7 +522,7 @@ def page_health(day: str | None) -> None:
     st.dataframe(pd.DataFrame([
         {"Setting": "Telegram mode", "Value": mode, "Meaning": "dry = messages only saved to a file, live = sent to phones"},
         {"Setting": "Model status", "Value": g.get("status"), "Meaning": "re-checked every Saturday"},
-        {"Setting": "Last model check", "Value": g.get("asof", "–"), "Meaning": ""}]), hide_index=True, use_container_width=True)
+        {"Setting": "Last model check", "Value": g.get("asof", "–"), "Meaning": ""}]), hide_index=True, width="stretch")
 
 
 def page_learn() -> None:
@@ -549,9 +568,12 @@ def auto_refresh() -> None:
     """During market hours, re-run the page every 30 s so the live chart and alerts stay current."""
     from src.ops.calendar import MarketCalendar
     now = pd.Timestamp.now(tz="Asia/Kolkata")
-    first = st.session_state.setdefault("_ar_first", True)
-    st.session_state["_ar_first"] = False
-    if not first and MarketCalendar().is_open(now.to_pydatetime()):
+    # Only the fragment's own 30 s timer may trigger a refresh. During a normal page run (first load or a
+    # click on another page) the last full run is "now", so we do nothing and the click is not swallowed.
+    last = st.session_state.get("_full_run_at")
+    if last is None or (now - last).total_seconds() < 25:
+        return
+    if MarketCalendar().is_open(now.to_pydatetime()):
         st.cache_data.clear()
         st.rerun(scope="app")
 
@@ -560,6 +582,7 @@ def auto_refresh() -> None:
 def main() -> None:
     if not login_gate():
         return
+    st.session_state["_full_run_at"] = pd.Timestamp.now(tz="Asia/Kolkata")
     source, day = pick_day()
     pages = [
         st.Page(lambda: page_today(source, day), title="Today", icon="📊", url_path="today", default=True),

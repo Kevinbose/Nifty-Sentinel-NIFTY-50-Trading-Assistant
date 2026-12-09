@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import pandas as pd
 
 from src.reports import weekly as W
@@ -29,3 +31,23 @@ def test_weekly_scorecard(tmp_path, monkeypatch):
     assert w["net_pts"] < w["gross_pts"] - 4 * 10              # ~15 pts cost per trade
     assert r["trader"]["took"]["n"] == 1 and r["trader"]["no_answer"] == 3
     assert "PAPER" in r["text"] and len(r["text"]) < 4096
+
+
+def test_weekly_scores_model_signals_on_the_tested_option():
+    import numpy as np
+    import pandas as pd
+    from src.labels.profiles import FnoCosts
+    from src.reports.weekly import add_costs
+    from src.strategy import model_cfg
+    cfg = model_cfg("index.yaml")
+    cfg = {**cfg, "instrument": {**cfg["instrument"], "option_dir": "sell"}}
+    j = pd.DataFrame([
+        {"rule": "model", "side": -1, "entry": 24500.0, "exit": 24400.0, "vix": 14.0, "dte": 3.0, "vix_exit": 13.5,
+         "entry_time": "2026-11-06 09:25:00+05:30", "exit_time": "2026-11-06 11:55:00+05:30"},
+        {"rule": "model", "side": -1, "entry": 24500.0, "exit": 24400.0, "vix": np.nan, "dte": np.nan,
+         "vix_exit": np.nan, "entry_time": "2026-11-06 09:25:00+05:30", "exit_time": "2026-11-06 11:55:00+05:30"}])
+    out = add_costs(j, cfg)
+    fc = FnoCosts(cfg)
+    want = fc.option(-1, 24500.0, 24400.0, 14.0, 3.0, 155.0, vix_exit=13.5, minute_entry=10.0)["net_rs"] / fc.lot
+    assert out["net_pts"].iloc[0] == pytest.approx(want)
+    assert out["net_pts"].iloc[1] == pytest.approx(fc.futures(-1, 24500.0, 24400.0)["net_rs"] / fc.lot)

@@ -60,12 +60,12 @@ class TelegramClient:
         self.retries = retries
         self.http = session or requests.Session()
 
-    def call(self, method: str, timeout: float | None = None, **payload) -> dict:
+    def call(self, method: str, http_timeout: float | None = None, **payload) -> dict:
         url = API.format(token=self._token, method=method)
         last = "unknown error"
         for attempt in range(self.retries):
             try:
-                r = self.http.post(url, json=payload, timeout=timeout or self.timeout)
+                r = self.http.post(url, json=payload, timeout=http_timeout or self.timeout)
                 body = r.json() if r.content else {}
             except Exception as exc:          # noqa: BLE001 - any failure, scrubbed of the token
                 last = scrub(f"{type(exc).__name__}: {exc}", self._token)
@@ -97,9 +97,14 @@ class TelegramClient:
             ids.append(self.call("sendMessage", **payload).get("message_id"))
         return ids
 
-    def edit_message(self, chat_id: str, message_id: int, text: str) -> None:
-        self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text[:LIMIT],
-                  parse_mode="HTML", disable_web_page_preview=True)
+    def edit_message(self, chat_id: str, message_id: int, text: str,
+                     buttons: list[list[tuple[str, str]]] | None = None) -> None:
+        payload = {"chat_id": chat_id, "message_id": message_id, "text": text[:LIMIT], "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        kb = keyboard(buttons) if buttons else None
+        if kb:
+            payload["reply_markup"] = kb                 # keep the buttons (Took it -> later Exited)
+        self.call("editMessageText", **payload)
 
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self.call("answerCallbackQuery", callback_query_id=callback_id, text=text)
@@ -108,4 +113,4 @@ class TelegramClient:
         payload = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = offset
-        return self.call("getUpdates", timeout=timeout + 10, **payload) or []
+        return self.call("getUpdates", http_timeout=timeout + 10, **payload) or []

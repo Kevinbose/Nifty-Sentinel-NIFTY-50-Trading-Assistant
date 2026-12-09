@@ -142,8 +142,22 @@ def constituent_proxy(bars: pd.DataFrame, symbols: list[str] | None = None,
     return out.reset_index()
 
 
+def vix_units(s: pd.DataFrame) -> pd.DataFrame:
+    """The 5-min India VIX history stores some days as a fraction (0.15) instead of a percentage (15):
+    Jan-Sep 2016 and 1 Mar 2021 (171 days; the daily series is fine). A day whose highest value is below 2
+    cannot be a real VIX (all-time low ~8), so it is scaled by 100. Without this the option price on
+    those days is ~0 and a stopped-out sold option 'loses' only the brokerage."""
+    s = s.copy()
+    frac = s.groupby("date")["high"].transform("max") < 2
+    for c in ("open", "high", "low", "close"):
+        s.loc[frac, c] = s.loc[frac, c] * 100
+    return s
+
+
 def _since_open(bars: pd.DataFrame, symbol: str, name: str) -> pd.DataFrame:
     s = bars[(bars["symbol"] == symbol) & (bars["session_tag"] == "regular")].sort_values("bar_start")
+    if symbol == "INDIAVIX":
+        s = vix_units(s)
     first = s.groupby("date")["open"].transform("first")
     return pd.DataFrame({"date": s["date"], "bar_start": s["bar_start"],      # keep tz (IST)
                          f"nx_{name}": s["close"],

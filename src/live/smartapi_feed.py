@@ -195,6 +195,55 @@ def probe(interval: str, symbols: list[str], first_year: int = 2010) -> None:
         print(sym, interval, "rows in the first week of March each year ->", " ".join(found))
 
 
+def today_bars(symbols: list[str], gap_s: float = 3.0, retry_s: float = 15.0, max_tries: int = 40,
+               margin_s: float = 20.0) -> tuple[list[dict], pd.Timestamp]:
+    """Late start: today's CLOSED 5-min candles from 09:15 up to `cut`, as aggregator-style dicts.
+
+    Call it just as the live feed starts. `cut` is the first 5-min boundary at least `margin_s`
+    after now, so the live feed sees every slot from `cut` on in full; this waits until `cut`
+    has passed, then makes ONE request per symbol (09:15 -> now) and keeps bars that start before
+    `cut`. Broker throttling is met with steady `retry_s` waits (not the long back-off used for
+    big backfills). Returns (bars, cut)."""
+    now = pd.Timestamp.now(tz=IST)
+    cut = (now + pd.Timedelta(seconds=margin_s)).ceil("5min")
+    for i in range(max_tries):                 # the login call is throttled too
+        try:
+            api, _ = login()
+            break
+        except Exception as exc:
+            log.warning("login for today's candles: %s (retry %d)", str(exc)[:120], i + 1)
+            time.sleep(retry_s)
+    else:
+        raise RuntimeError("could not log in for today's candles")
+    toks = token_map(symbols)
+    wait = (cut - pd.Timestamp.now(tz=IST)).total_seconds() + 5
+    if wait > 0:
+        time.sleep(wait)
+    t0 = cut.normalize() + pd.Timedelta(hours=9, minutes=15)
+    out = []
+    for sym, tok in toks.items():
+        params = {"exchange": "NSE", "symboltoken": tok, "interval": "FIVE_MINUTE",
+                  "fromdate": t0.strftime("%Y-%m-%d %H:%M"),
+                  "todate": pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d %H:%M")}
+        r = None
+        for i in range(max_tries):
+            time.sleep(gap_s if i == 0 else retry_s)
+            try:
+                r = api.getCandleData(params)
+                break
+            except Exception as exc:          # plain-text "exceeding access rate" body
+                log.warning("%s: %s (retry %d)", sym, str(exc)[:120], i + 1)
+        if not (r and r.get("status") and r.get("data")):
+            log.warning("%s: no candles for today (%s)", sym, (r or {}).get("message"))
+            continue
+        for ts, o, h, l, c, v in r["data"]:
+            bs = pd.Timestamp(ts).tz_convert(IST)
+            if bs < cut:
+                out.append({"symbol": sym, "bar_start": bs, "open": float(o), "high": float(h),
+                            "low": float(l), "close": float(c), "volume": float(v or 0)})
+    return out, cut
+
+
 # ------------------------------------------------------------------ live stream
 def stream(on_bars, symbols: list[str] | None = None, stop_at: str | None = None,
            on_health=None, max_reconnects: int = 20) -> None:
@@ -295,7 +344,16 @@ def stream(on_bars, symbols: list[str] | None = None, stop_at: str | None = None
                 health.update(state="live"),
                 ws.subscribe("trading01", 2, [{"exchangeType": 1, "tokens": list(toks.values())}]))
             ws.on_error = lambda _ws, err: log.error("websocket error: %s", str(err)[:200])
-            ws.connect()                 # blocks until closed (by us at the close, or by a drop)
+            # connect() blocks until the socket closes. On 2026-12-09 its close callback raised at 15:31 and
+            # connect() never returned, so the day's close/EOD never ran: run it in a thread and stop waiting
+            # once the session is over (the thread is a daemon thread; the process can exit).
+            conn = threading.Thread(target=ws.connect, daemon=True)
+            conn.start()
+            while conn.is_alive() and not done.is_set():
+                conn.join(1.0)
+            if done.is_set() and conn.is_alive():
+                close_ws()
+                conn.join(10.0)
         except Exception as exc:
             log.error("stream connection failed: %s", str(exc)[:200])
         if done.is_set():

@@ -66,7 +66,24 @@ def expected_max_sr(trial_srs, n_trials: int) -> float:
 
 
 def dsr(r, trial_srs, n_trials: int) -> float:
+    """Old form: hurdle from the spread of the trials' Sharpe ratios (pooled). Kept for reports."""
     return psr(r, expected_max_sr(trial_srs, n_trials))
+
+
+def expected_max_sr_null(n_trials: int, n_obs: int) -> float:
+    """E[max of N per-period SR estimates] when every trial's true SR is 0: each estimate has noise
+    sd 1/sqrt(T-1) (Bailey & Lopez de Prado). Independent trials assumed -> cautious for correlated ones."""
+    if n_trials < 2 or n_obs < 3:
+        return 0.0
+    z1 = stats.norm.ppf(1 - 1 / n_trials)
+    z2 = stats.norm.ppf(1 - 1 / (n_trials * np.e))
+    return float(((1 - EULER) * z1 + EULER * z2) / np.sqrt(n_obs - 1))
+
+
+def dsr_null(r, n_trials: int) -> float:
+    """Deflated Sharpe: P[true SR > what the best of n_trials zero-edge strategies would show by luck]."""
+    r = np.asarray(r, dtype=float)
+    return psr(r, expected_max_sr_null(n_trials, len(r)))
 
 
 def pbo(returns: pd.DataFrame, n_blocks: int = 8) -> dict:

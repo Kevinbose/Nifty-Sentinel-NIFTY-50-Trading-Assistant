@@ -38,6 +38,11 @@ class Calibrator:
             return self
         if self.method == "sigmoid":
             self.m_ = LogisticRegression(C=1e6, max_iter=1000).fit(_logit(p_raw).reshape(-1, 1), y, sample_weight=w)
+        elif self.method == "linear_sigmoid":            # raw score is not a probability (e.g. rupees)
+            x = np.asarray(p_raw, dtype=float)
+            self.mu_, self.sd_ = float(np.mean(x)), float(np.std(x) or 1.0)
+            self.m_ = LogisticRegression(C=1e6, max_iter=1000).fit(((x - self.mu_) / self.sd_).reshape(-1, 1), y,
+                                                                    sample_weight=w)
         elif self.method == "isotonic":
             self.m_ = IsotonicRegression(out_of_bounds="clip", y_min=EPS, y_max=1 - EPS).fit(p_raw, y, sample_weight=w)
         elif self.method != "none":
@@ -52,6 +57,8 @@ class Calibrator:
             return np.full(len(p_raw), self.const_)
         if self.method == "sigmoid":
             return self.m_.predict_proba(_logit(p_raw).reshape(-1, 1))[:, 1]
+        if self.method == "linear_sigmoid":
+            return self.m_.predict_proba(((p_raw - self.mu_) / self.sd_).reshape(-1, 1))[:, 1]
         return self.m_.predict(p_raw)
 
 

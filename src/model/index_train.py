@@ -152,6 +152,25 @@ def cpcv_paths(dev: pd.DataFrame, cfg: dict) -> tuple[list[float], list[float]]:
 
 
 # ------------------------------------------------------------------ main
+def write_gate(out: dict, model_dir=None) -> bool:
+    """Record this (logistic index model) result. It always goes to gate_status_index_train.json;
+    it replaces the LIVE gate_status.json only if the live gate also came from this model. A gate
+    written by another model (e.g. the bar-level selling model, source "bar_model_frequency")
+    is never overwritten by the weekly retrain of this one. Returns True if the live gate changed."""
+    d = model_dir or MODEL_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    text = json.dumps({**out, "source": "index_train"}, indent=2, default=float)
+    (d / "gate_status_index_train.json").write_text(text, encoding="utf-8")
+    live = d / "gate_status.json"
+    if live.exists():
+        cur = json.loads(live.read_text(encoding="utf-8"))
+        if cur.get("source", "index_train") != "index_train":
+            log.info("live gate is from %s: left unchanged (this model: %s)", cur["source"], out["status"])
+            return False
+    live.write_text(text, encoding="utf-8")
+    return True
+
+
 def run(cfg: dict | None = None) -> dict:
     cfg = cfg or model_cfg("index.yaml")
     ev, cut, lot = load_events(cfg)
@@ -208,7 +227,7 @@ def run(cfg: dict | None = None) -> dict:
            "rules": {"best_rule": best_rule, **rules_res, "stats": l0s, "checks": gate["rules_checks"]},
            "model_beats_rules": gate["model_beats_rules"], "holdout_opened": hs is not None}
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    (MODEL_DIR / "gate_status.json").write_text(json.dumps(out, indent=2, default=float), encoding="utf-8")
+    write_gate(out)
     write_report(out, oof, picked, final, model_paths, cfg, len(trials))
     return out
 

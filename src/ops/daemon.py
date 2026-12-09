@@ -89,6 +89,7 @@ class Daemon:
         self.lock = Lock()
         self.stream_proc: subprocess.Popen | None = None
         self.stream_restarts = 0
+        self.hb_last = None          # 'written' time of the last heartbeat read from the current stream
 
     def due(self, d: date, now: datetime, job: str, hm: str) -> bool:
         return now >= _at(d, hm) and DayState(d).status(job) in ("pending", "failed") \
@@ -104,6 +105,12 @@ class Daemon:
             if _at(d, s["stream"]) <= now < _at(d, s["stream_stop"]):
                 self.supervise_stream(d, now)
             elif self.stream_proc is not None and self.stream_proc.poll() is not None:
+                self.stream_proc = None
+            elif (self.stream_proc is not None and now >= _at(d, s["stream_stop"]) + pd.Timedelta(minutes=10)):
+                # the feed should have exited at stream_stop; a stuck one would block close/EOD forever
+                log.warning("stream process still running 10 min after %s: stopping it", s["stream_stop"])
+                self.stream_proc.kill()
+                self.stream_proc.wait(30)
                 self.stream_proc = None
             if now >= _at(d, s["stream_stop"]) and (self.stream_proc is None or self.stream_proc.poll() is not None):
                 for job in ("close", "eod"):
@@ -142,14 +149,17 @@ class Daemon:
             self.stream_proc = subprocess.Popen([PY, "-m", "src.ops.daemon", "job", "stream", "--date", str(d)],
                                                 cwd=ROOT)
             self.stream_started = now
+            self.hb_last = None
             return
         hb = day_dir(d) / "heartbeat.json"
-        age = None
         if hb.exists():
             try:
-                age = (now - pd.Timestamp(json.loads(hb.read_text())["written"]).to_pydatetime()).total_seconds()
+                w = pd.Timestamp(json.loads(hb.read_text())["written"]).to_pydatetime()
+                if w >= self.stream_started:                 # a heartbeat from THIS stream process
+                    self.hb_last = w
             except (ValueError, KeyError, OSError):
-                age = None
+                pass                 # Windows: file being replaced this instant -> keep the last good reading
+        age = None if self.hb_last is None else (now - self.hb_last).total_seconds()
         started_for = (now - self.stream_started).total_seconds()
         if (age is None and started_for > 180) or (age is not None and age > sup["heartbeat_max_age_s"]):
             self.notifier.send("feed", f"🛑 Live feed silent for {age or started_for:.0f}s: restarting it.",

@@ -27,6 +27,14 @@ class DayState:
         return self.data.get(job, {})
 
     def set(self, job: str, status: str, **kw) -> None:
+        # re-read first: another process (a manual `job` run, the stream child) may have written other
+        # jobs since this object was loaded; writing a stale copy would mark them pending again and the
+        # daemon would re-run them (2026-12-09: a second EOD message was sent that way)
+        if self.path.exists():
+            try:
+                self.data = {**self.data, **json.loads(self.path.read_text())}
+            except (ValueError, OSError):
+                pass
         rec = self.data.setdefault(job, {"attempts": 0})
         rec.update(status=status, at=str(pd.Timestamp.now(tz=IST).floor("s")), **kw)
         if status == "running":

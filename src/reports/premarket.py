@@ -211,7 +211,7 @@ def main() -> None:
     print(kit["text"].encode("ascii", "replace").decode())
     if a.send:
         from ..notify import get_notifier
-        get_notifier().send("kit", kit["text"], "INFO", dedup_key=f"kit:{kit['session']}")
+        get_notifier().send("kit", kit["text"], "WARN", dedup_key=f"kit:{kit['session']}")
 
 
 if __name__ == "__main__":
