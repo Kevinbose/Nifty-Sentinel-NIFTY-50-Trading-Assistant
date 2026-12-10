@@ -128,8 +128,24 @@ def build_kit(session: date | None = None, cal: MarketCalendar | None = None) ->
            "bias": {"score": sc, "label": label, "hist": hist}, "events": ev,
            "expiry": str(exp) if exp else None, "cpr_pct": cpr_pct,
            "gate": gate.get("status", "NO_GO"), "paper": gate.get("paper", True)}
+    kit["global_asof"] = global_asof(daily, sess)
     kit["text"] = render(kit)
     return kit
+
+
+def global_asof(daily: pd.DataFrame, sess: pd.Timestamp) -> dict:
+    """Date of the close each global group's numbers come from (the bar known before 09:15 IST),
+    and whether it is older than the last weekday before the session (a missed download)."""
+    t_open = pd.Timestamp(f"{sess.date()} 09:15", tz=IST)
+    want = (sess - pd.offsets.BDay(1)).date()
+    out = {}
+    for grp, sym in (("US", "SP500"), ("oil", "BRENT"), ("Asia", "NIKKEI")):
+        g = daily[(daily["symbol"] == sym) & (pd.to_datetime(daily["available_at"]) < t_open)]
+        if g.empty:
+            continue
+        d0 = pd.Timestamp(g["date"].max()).date()
+        out[grp] = {"date": str(d0), "old": d0 < want}
+    return out
 
 
 def render(k: dict) -> str:
@@ -140,8 +156,14 @@ def render(k: dict) -> str:
     if k["stale_context"]:
         lines.append("⚠️ Last night's data update is missing: global/F&amp;O numbers are one day old.")
     lines.append(f"Prev close {k['prev_close']:,.0f} ({e(k['prev_date'])}) · ATR {k['atr']:,.0f} pts")
-    lines += ["", "<b>Global cues (last close)</b>",
-              f"US S&amp;P {_pct(c.get('SP500_ret'))} · Nasdaq {_pct(c.get('NASDAQ_ret'))} · "
+    ga = k.get("global_asof") or {}
+    asof = " · ".join(f"{g} {pd.Timestamp(v['date']):%d %b}" for g, v in ga.items())
+    lines += ["", "<b>Global cues (last close)</b>" + (f" · closes of {e(asof)}" if asof else "")]
+    old = [g for g, v in ga.items() if v.get("old")]
+    if old:
+        lines.append(f"⚠️ {e(', '.join(old))} close is older than the last trading day: the morning refresh "
+                     "may have failed, so the model's global inputs are stale today.")
+    lines += [f"US S&amp;P {_pct(c.get('SP500_ret'))} · Nasdaq {_pct(c.get('NASDAQ_ret'))} · "
               f"Nikkei {_pct(c.get('NIKKEI_ret'))} · Hang Seng {_pct(c.get('HANGSENG_ret'))}",
               f"USD/INR {_pct(c.get('USDINR_ret'), 2)} · Brent {_pct(c.get('BRENT_ret'))} · Dollar index {_pct(c.get('DXY_ret'), 2)}"]
     vix = c.get("vix")

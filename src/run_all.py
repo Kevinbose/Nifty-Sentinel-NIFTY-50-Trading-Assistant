@@ -4,6 +4,7 @@
     .venv/Scripts/python -m src.run_all --evening    # nightly: fetch new EOD + broker candles, clean, features
     .venv/Scripts/python -m src.run_all --evening --premarket   # ... and prepare tomorrow's session
     .venv/Scripts/python -m src.run_all --evening --index       # ... and rebuild Nifty index rows (daemon)
+    .venv/Scripts/python -m src.run_all --morning               # 08:15: final global closes -> today's context
     .venv/Scripts/python -m src.run_all --train      # rebuild data + events + retrain meta-model + reports
 
 --train runs Phases 5-9 after the data steps: primary signals + triple-barrier labels
@@ -32,11 +33,20 @@ def step(*args: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--evening", action="store_true", help="incremental nightly refresh")
+    ap.add_argument("--morning", action="store_true",
+                    help="pre-open refresh: global daily closes + India VIX, then clean, features, index rows. "
+                         "The evening run cannot see last night's US / oil closes (they come at 02:30-03:30 IST)")
     ap.add_argument("--premarket", action="store_true", help="also build tomorrow's session context")
     ap.add_argument("--index", action="store_true", help="also rebuild the Nifty index feature rows (Track N)")
     ap.add_argument("--train", action="store_true", help="also rebuild events and retrain the meta-model")
     ap.add_argument("--skip-tests", action="store_true")
     a = ap.parse_args()
+    if a.morning:
+        step("-m", "src.data.download_free", "--only", "globals", "--refresh-recent", "7")
+        step("-m", "src.clean.run_clean")
+        step("-m", "src.features.build")
+        step("-m", "src.features.index_intraday")
+        return
     if a.evening:
         step("-m", "src.data.download_free", "--years", "0.05", "--refresh-recent", "10")          # new bhavcopy/F&O days, Yahoo daily+global
         for itv in ("5m", "1h"):

@@ -121,7 +121,11 @@ def day_summary(tn: pd.DataFrame, atr: float) -> dict:
 
 def build_eod(day_dir: Path, cfg: dict | None = None) -> dict:
     cfg = cfg or model_cfg("index.yaml")
-    tn = pd.read_parquet(day_dir / "track_n_today.parquet").sort_values("bar_start")
+    tn = pd.read_parquet(day_dir / "track_n_today.parquet").sort_values("bar_start", kind="stable")
+    # one row per 5-min slot inside the session (a late tick once re-emitted a closed bar, 10 Dec 2026)
+    tn = tn.drop_duplicates("bar_start", keep="first")
+    hm = tn["bar_start"].dt.strftime("%H:%M")
+    tn = tn[(hm >= "09:15") & (hm <= "15:25")].reset_index(drop=True)
     journal = json.loads((day_dir / "journal.json").read_text()) if (day_dir / "journal.json").exists() else []
     st = json.loads((day_dir / "monitor_state.json").read_text())
     levels, atr, pc = st["levels"], st["atr"], st["prev_close"]
@@ -137,6 +141,14 @@ def build_eod(day_dir: Path, cfg: dict | None = None) -> dict:
     rep = {"date": day_dir.name, "day": ds, "prev_close": pc, "atr": atr, "signals": rows, "alerts": alerts}
     rep["text"] = render(rep, names)
     return rep
+
+
+def is_held(s: dict) -> bool:
+    """A pick kept from Telegram and outside the system's tested book (older journals: inferred)."""
+    h = s.get("held")
+    if h is not None and str(h).lower() in ("true", "false"):
+        return str(h).lower() == "true"
+    return not s.get("sent") and not s.get("system", True)
 
 
 def render(r: dict, names: dict) -> str:
@@ -183,6 +195,13 @@ def render(r: dict, names: dict) -> str:
             parts.append(f"{n_late} were its 9th or later picks (these lost money on average in testing)")
         lines.append("Outside the tested list: " + "; ".join(parts) + ".")
     # --- the system's own paper book: the tested trade list (one open trade at a time, every signal followed)
+    held = [s for s in r["signals"] if is_held(s)]
+    if held:
+        hp = sum(s["pts"] for s in held if s.get("pts") is not None and np.isfinite(s["pts"]))
+        lines += ["", f"<b>Held from you</b>: {len(held)} pick(s) not sent (not signals) · "
+                      f"{hp:+,.0f} pts before costs if each had been taken"]
+        for s in held[:12]:
+            lines.append(line(s, f" ({e(s.get('skip_reason') or 'held')})"))
     allp = [s for s in r["signals"] if s.get("system", True)]
     tot = sum(s["pts"] for s in allp if s.get("pts") is not None and np.isfinite(s["pts"]))
     wins = sum(1 for s in allp if s.get("outcome") == "target")

@@ -8,6 +8,7 @@ cooldown_min:
   default: 15
   signal: 0
   trade_update: 0
+  held: 0                         # "held, not a signal" note: once per pick
   level_break: 0
   sharp_move: 15
   vix_spike: 30

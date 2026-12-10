@@ -9,6 +9,7 @@ Nothing here places orders.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import threading
@@ -51,6 +52,15 @@ def history_bars(session: date, n: int = HISTORY_SESSIONS) -> pd.DataFrame:
     b = b[b["symbol"].isin(needed_symbols())]
     days = sorted(d for d in b["date"].unique() if pd.Timestamp(d) < pd.Timestamp(session))[-n:]
     return b[b["date"].isin(days)].reset_index(drop=True)
+
+
+def held_note(side: int, when, entry: float, reason: str, rank: int) -> str:
+    """Telegram note for a pick held back from the trader: information only (no buttons, not a card)."""
+    word = "BUY" if side > 0 else "SELL"
+    return (f"⏸ <b>Held, not a signal</b> · {pd.Timestamp(when):%H:%M}\n"
+            f"The model also picked a {word} at {entry:,.0f} (its pick {rank} today), but it was not sent: "
+            f"{html.escape(reason)}.\n"
+            "Nothing to do. The system follows it on paper; the evening report shows how it would have done.")
 
 
 def _num(v) -> float | None:
@@ -105,6 +115,7 @@ class IndexSession:
         self.all_signals = pd.DataFrame()
         self._lock = threading.RLock()
         self.index_slots: dict = {}                    # NIFTY bar_start -> bar_end received so far
+        self.bar_keys: set = set()                     # (symbol, bar_start) already taken in: no duplicates
         bundle = latest_bundle()
         self.scorer = BarScorer(bundle) if bundle else None
         if self.scorer is None:
@@ -136,6 +147,20 @@ class IndexSession:
             return []
         bars = bars[bars["symbol"].isin(needed_symbols())]
         with self._lock:
+            # a bar seen before (late tick re-emitting a closed bar, or the saved file replayed after a
+            # restart) is dropped: the first copy wins. Duplicates multiply rows in track_n and skew
+            # every multi-bar feature after them.
+            keys = list(zip(bars["symbol"], pd.to_datetime(bars["bar_start"])))
+            keep = []
+            for k in keys:
+                keep.append(k not in self.bar_keys)
+                self.bar_keys.add(k)
+            if not all(keep):
+                log.warning("dropped %d duplicate bar(s): %s", keep.count(False),
+                            sorted({f"{s} {b:%H:%M}" for (s, b), ok in zip(keys, keep) if not ok})[:5])
+                bars = bars[np.array(keep)]
+            if bars.empty:
+                return []
             self.today.append(bars)
             for bs, be in bars.loc[bars["symbol"] == INDEX, ["bar_start", "bar_end"]].itertuples(index=False):
                 self.index_slots[bs] = pd.Timestamp(be)
@@ -259,32 +284,41 @@ class IndexSession:
                           pd.Timestamp(r["date"]).tz_localize(r["bar_end"].tz)
                           + pd.Timedelta(minutes=hm_to_min(self.cfg["barriers"]["vertical"])))
             p_show = self.scorer.display_p(side, float(pk.p))
+            by_book = False
             if self.late_until is not None and pd.Timestamp(r["available_at"]) <= self.late_until:
                 decision = "before the system was started"      # system paper book only, never a card
             elif self.silent and self.sent_before is not None and sid not in self.sent_before:
                 decision = "found while the system was restarting (not sent)"
             else:
                 decision = self.book.on_signal(sid)
+                by_book = True
             sent = decision == "send"
-            if not (system or sent):
-                log.info("model %s at %s not sent (%s) and not in the system's book (%s)",
+            # held = the model's pick, kept from Telegram and not in the system's tested book (its own
+            # paper trade was open, or it is a pick past the tested list). It is still journaled and
+            # followed on paper, so the dashboard and the evening report show what it would have done.
+            held = not (system or sent)
+            if held:
+                log.info("model %s at %s held (%s); not in the system's book (%s)",
                          "BUY" if side > 0 else "SELL", r["bar_start"], decision,
                          "its paper trade is still open" if extra == "open" else f"pick {rank} of the day")
-                continue
             if system:
                 self.system_ids.add(sid)
-            # every signal that is in the system book or sent to the trader is followed bar by bar
+            # every pick is followed bar by bar (held ones only on paper: Telegram never hears about them)
             self.trackers[sid] = TradeTracker(sid, side, stop, float(prof["rr"]), self.cfg["barriers"]["vertical"],
                                               max_bars=hold)
             self.journal.append({"signal_id": sid, "date": str(self.session), "rule": "model", "side": side,
                                  "signal_time": str(r["available_at"]), "ref_entry": entry, "stop": stop,
                                  "rr": float(prof["rr"]), "max_bars": hold, "p": p_show,
                                  "sent": sent, "skip_reason": None if sent else decision, "system": system,
-                                 "extra": extra,
+                                 "extra": extra, "held": held, "rank": rank,
                                  "paper": self.gate.get("paper", True),
                                  # for scoring the tested instrument (sold/bought option) in the weekly card
                                  "vix": _num(r.get("nx_vix")), "dte": _num(r.get("k_dte"))})
             if not sent:
+                if by_book:          # held by the trader's book: tell him, as a note (not a card, no buttons)
+                    out.append(self._send("held", held_note(side, r["available_at"], entry, decision, rank),
+                                          "WARN", f"held:{sid}", payload={"signal_id": sid, "side": side,
+                                                                          "entry": entry, "reason": decision}))
                 continue
             feats = r.to_dict()
             why = model_reasons(self.scorer.explain(r, side), feats)

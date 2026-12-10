@@ -25,6 +25,10 @@ import requests
 import yfinance as yf
 
 ROOT = Path(__file__).resolve().parents[2]
+if __package__ in (None, ""):                 # run as a script path: make `src` importable
+    sys.path.insert(0, str(ROOT))
+from src.common.config import pipeline_cfg   # noqa: E402
+from src.common.market import IST, at_time   # noqa: E402
 DATA = ROOT / "data"
 META = DATA / "meta"
 YAHOO = DATA / "raw" / "yahoo"
@@ -97,6 +101,26 @@ def _save(df: pd.DataFrame, path: Path) -> None:
     df.to_csv(path)  # keep datetime index
 
 
+def complete_only(df: pd.DataFrame, name: str, now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Drop daily bars that are still forming. Yahoo returns today's bar while the market is open
+    (oil, gold, dollar and US-bond futures trade almost round the clock), and once saved it looked
+    like a final close: on 9 Dec 2026 the evening download stored Brent at -1.7% for the day; it
+    closed +0.95%. A bar dated D is kept only after D <close> in its exchange's time zone
+    (configs/pipeline.yaml global_series; Indian series: the 15:30 IST close)."""
+    if df is None or df.empty:
+        return df
+    cfg = pipeline_cfg()
+    g = cfg["global_series"].get(name)
+    hm, tz = (g["close"], g["tz"]) if g else (cfg["session"]["close"], IST)
+    day = pd.Series(pd.to_datetime(pd.Index(df.index).astype(str).str[:10]), index=range(len(df)))
+    closes = at_time(day, hm, tz=tz)
+    now = pd.Timestamp.now(tz=IST) if now is None else pd.Timestamp(now).tz_convert(IST)
+    keep = (closes <= now).to_numpy()
+    if not keep.all():
+        log.info("yahoo 1d  %-14s dropped %d bar(s) still trading", name, int((~keep).sum()))
+    return df[keep]
+
+
 def _refresh_daily(tk: str, name: str, path: Path, days: int) -> None:
     """Append the last `days` of daily bars to an existing file (the nightly run used to skip
     existing files, so daily/global series never advanced). Rows are keyed by their date string."""
@@ -107,11 +131,33 @@ def _refresh_daily(tk: str, name: str, path: Path, days: int) -> None:
         new.columns = new.columns.get_level_values(0)
     new.index = new.index.astype(str)
     new.index.name = "datetime"
+    new = complete_only(new, name)
     old = pd.read_csv(path, index_col=0, dtype={0: str})
+    old = complete_only(old, name)            # a partial bar saved by an older run is dropped too
     df = pd.concat([old, new[[c for c in new.columns if c in old.columns]]])
     df = df[~df.index.str[:10].duplicated(keep="last")].sort_index()
     df.to_csv(path)
     log.info("yahoo 1d  %-14s refreshed, last=%s", name, df.index[-1][:10])
+
+
+def refresh_globals(days: int = 7) -> int:
+    """Morning refresh (08:15 IST): the last `days` daily bars of the global series and India VIX,
+    so the day's context uses last night's FINAL US / oil / dollar closes and yesterday's Asian
+    closes. Returns how many series failed."""
+    failed = 0
+    for tk, name in (GLOBAL | {"^INDIAVIX": "INDIAVIX"}).items():
+        path = YAHOO / "1d" / f"{name}.csv.gz"
+        try:
+            if path.exists():
+                _refresh_daily(tk, name, path, days)
+            else:
+                _save(complete_only(yf.Ticker(tk).history(period="max", interval="1d", auto_adjust=False,
+                                                          actions=True), name), path)
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            log.warning("yahoo refresh %s failed: %s", name, e)
+        time.sleep(0.3)
+    return failed
 
 
 def download_yahoo(symbols: list[str], refresh_days: int = 0) -> None:
@@ -133,6 +179,8 @@ def download_yahoo(symbols: list[str], refresh_days: int = 0) -> None:
                 continue
             try:
                 df = yf.Ticker(tk).history(interval=interval, auto_adjust=False, actions=True, **kw)
+                if interval == "1d":
+                    df = complete_only(df, name)
                 _save(df, path)
                 log.info("yahoo %s %-14s rows=%d", interval, name, len(df))
             except Exception as e:  # noqa: BLE001
@@ -259,8 +307,9 @@ def download_fo_ohlc(s: requests.Session, years: float) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", type=float, default=3.0, help="history for NSE archives")
-    ap.add_argument("--only", choices=["meta", "yahoo", "bhav", "fo", "fo-ohlc"],
-                    help="fo-ohlc: Nifty option open/close prices only (not part of the default run)")
+    ap.add_argument("--only", choices=["meta", "yahoo", "bhav", "fo", "fo-ohlc", "globals"],
+                    help="fo-ohlc: Nifty option open/close prices only (not part of the default run); "
+                         "globals: morning refresh of the global daily series + India VIX")
     ap.add_argument("--refresh-recent", type=int, default=0, metavar="DAYS",
                     help="also append the last DAYS of Yahoo daily/global bars to existing files (nightly)")
     a = ap.parse_args()
@@ -269,6 +318,12 @@ def main() -> None:
     if a.only == "fo-ohlc":
         download_fo_ohlc(s, a.years)
         log.info("done")
+        return
+    if a.only == "globals":
+        bad = refresh_globals(max(a.refresh_recent, 7))
+        log.info("globals refreshed (%d failed)", bad)
+        if bad > len(GLOBAL) // 2:
+            raise SystemExit(f"global refresh failed for {bad} series")
         return
     symbols = download_meta(s)
     if a.only in (None, "yahoo"):

@@ -13,7 +13,8 @@ monitors:
 
 # Daemon schedule (IST, trading days only except weekly). `python -m src.ops.daemon run`
 schedule:
-  morning: "08:15"           # build the morning kit (data from last night's update)
+  morning: "08:15"           # refresh global closes (final by 03:30 IST), then build the morning kit
+  morning_refresh_until: "09:00"   # later starts skip the refresh (it takes ~6 min) and use last evening's data
   kit: "09:05"               # send it
   stream: "09:05"            # live feed + signals until stream_stop
   stream_stop: "15:31"
@@ -22,7 +23,7 @@ schedule:
   nightly: "18:45"           # downloads + clean + features (retries until nightly_until)
   nightly_until: "21:30"
   weekly: {weekday: 5, time: "10:00"}    # Saturday: re-run index study + model gates
-timeouts_min: {morning: 20, kit: 5, close: 15, eod: 10, nightly: 120, weekly: 180}
+timeouts_min: {morning: 30, morning_refresh: 15, kit: 5, close: 15, eod: 10, nightly: 120, weekly: 180}
 supervisor:
   heartbeat_max_age_s: 60    # no heartbeat for this long in market hours -> alert you + restart stream
   max_stream_restarts: 5

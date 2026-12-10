@@ -80,7 +80,7 @@ TYPE_LABEL = {"kit": "🌅 Morning kit", "signal": "📣 Signal", "trade_entry":
               "trade_stop": "🛑 Stop", "trade_time_exit": "⏰ Time exit", "trade_cancel": "↩️ Cancelled",
               "sharp_move": "⚡ Sharp move", "big_day": "📏 Big day", "gap": "⚡ Gap", "level": "📍 Level crossed",
               "vix_spike": "😨 VIX spike", "vix_day": "😨 VIX up", "eod": "🌇 End of day", "feed": "🛑 Feed",
-              "weekly_scorecard": "🗓 Weekly", "weekly": "🗓 Model check"}
+              "weekly_scorecard": "🗓 Weekly", "weekly": "🗓 Model check", "held": "⏸ Held (not a signal)"}
 
 
 # ------------------------------------------------------------------ helpers
@@ -157,6 +157,13 @@ def pick_day() -> tuple[str, str | None]:
     return source, day
 
 
+def is_held(s: dict) -> bool:
+    """Held pick: kept from Telegram and outside the system's tested book (journal flag; older rows: inferred)."""
+    if "held" in s and s["held"] is not None and str(s["held"]).lower() in ("true", "false"):
+        return str(s["held"]).lower() == "true"
+    return not s.get("sent") and not s.get("system", True)
+
+
 def day_signals(b: dict) -> list[dict]:
     rows = (b.get("eod") or {}).get("signals") or b.get("journal") or []
     for r in rows:
@@ -203,9 +210,11 @@ def page_today(source: str, day: str | None) -> None:
                     f"{'▲' if vchg >= 0 else '▼'} {abs(vchg):.1f}% since open" if np.isfinite(vchg) else "",
                     "down" if np.isfinite(vchg) and vchg > 3 else ""), unsafe_allow_html=True)
     sysb = [s for s in sigs if s.get("system", True)]
+    heldb = [s for s in sigs if is_held(s)]
     pts = sum((s.get("pts") or 0) for s in sysb if s.get("pts") is not None and np.isfinite(s.get("pts")))
     took = sum(1 for s in sent if s.get("decision") == "Took it")
-    c4.markdown(kpi("Signals today", f"{len(sent)} sent to you", f"you took {took} · system's paper book: "
+    c4.markdown(kpi("Signals today", f"{len(sigs)} found · {len(sent)} sent to you",
+                    f"you took {took} · {len(heldb)} held · system's paper book: "
                     f"{len(sysb)} signal(s), {pts:+,.0f} pts before costs"), unsafe_allow_html=True)
 
     section("Price chart (each candle = 5 minutes)")
@@ -238,7 +247,8 @@ def page_today(source: str, day: str | None) -> None:
         oc = (s.get("outcome") or "open").replace("_", " ")
         tags = (f'<span class="tag {"buy" if buy else "sell"}">{"BUY" if buy else "SELL"}</span>'
                 + ('<span class="tag paper">PAPER</span>' if s.get("paper", True) else "")
-                + ("" if s.get("sent") else '<span class="tag grey">not sent</span>')
+                + ("" if s.get("sent") else '<span class="tag grey">held</span>' if is_held(s)
+                   else '<span class="tag grey">not sent</span>')
                 + (f'<span class="tag grey">you: {html.escape(str(s["decision"]))}</span>'
                    if s.get("sent") and s.get("decision") else "")
                 + (f'<span class="tag grey">confidence {s["p"] * 100:.0f}%</span>'
@@ -264,14 +274,21 @@ def page_today(source: str, day: str | None) -> None:
         st.caption("No cards sent to you today.")
     for s in mine:
         card(s)
-    st.markdown("**System's paper trades** — every signal the model found, sent or held, scored on its own")
-    held = [x for x in sigs if not x.get("sent")]
-    if sigs:
-        wins = sum(1 for x in sigs if x.get("outcome") == "target")
-        st.caption(f"{len(sigs)} signal(s): {wins} hit target · {pts:+,.0f} index pts before costs. "
-                   f"{len(held)} were held back from Telegram.")
-    with st.expander(f"Show all {len(sigs)} paper trades"):
-        for s in sigs:
+    st.markdown("**Held from you** — picks the model found but did not send (not signals to act on)")
+    explain("A pick is held when you are already in a trade, or you reached the daily limit of trades taken. "
+            "Held picks are followed on paper so you can see what they would have done; nothing was traded.")
+    if not heldb:
+        st.caption("Nothing was held today.")
+    for s in heldb:
+        card(s)
+    st.markdown("**System's paper trades** — the tested list (one trade at a time), scored on its own")
+    nsent = [x for x in sysb if not x.get("sent")]
+    if sysb:
+        wins = sum(1 for x in sysb if x.get("outcome") == "target")
+        st.caption(f"{len(sysb)} signal(s): {wins} hit target · {pts:+,.0f} index pts before costs. "
+                   f"{len(nsent)} of them were not sent to you.")
+    with st.expander(f"Show all {len(sysb)} paper trades"):
+        for s in sysb:
             card(s)
 
     section("Alerts sent today")

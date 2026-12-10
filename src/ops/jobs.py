@@ -39,14 +39,35 @@ def day_dir(d: date, base: Path | None = None) -> Path:
 
 # ------------------------------------------------------------------ morning / kit
 def morning(d: date, notifier=None, base: Path | None = None) -> str:
+    """Refresh the global closes (live runs before the open only), then build the morning kit.
+    The evening download cannot see last night's US / oil / dollar closes (final 02:30-03:30 IST),
+    so without this the day's context used a stale or half-day value (8-9 Dec 2026: Nikkei one
+    session old, Brent -1.7% vs its +0.95% close). Replays and tests never download."""
     from ..reports.premarket import build_kit, save_kit
+    note = ""
+    if base is None:
+        now = pd.Timestamp.now(tz=IST)
+        cut = pd.Timestamp(f"{d} {ops_cfg()['schedule'].get('morning_refresh_until', '09:00')}", tz=IST)
+        if now < cut:
+            try:
+                _run(["-m", "src.run_all", "--morning"], ops_cfg()["timeouts_min"].get("morning_refresh", 15))
+                note = ", global closes refreshed"
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                note = ", global refresh FAILED: last evening's data"
+                log.warning("morning global refresh failed: %s", exc)
+                (notifier or get_notifier()).send(
+                    "job_failed", f"⚠️ Morning refresh of global closes failed ({type(exc).__name__}). Today's "
+                    "context uses last evening's download (US / oil / dollar may be a day old).", "WARN",
+                    dedup_key=f"morning_refresh:{d}", audience="admin")
+        else:
+            note = ", started after the refresh window: last evening's global data"
     kit = build_kit(d)
     if base is None:
         save_kit(kit)
     else:
         out = day_dir(d, base)
         (out / "kit.md").write_text(kit["text"], encoding="utf-8")
-    return "built" + (" (stale context)" if kit["stale_context"] else "")
+    return "built" + (" (stale context)" if kit["stale_context"] else "") + note
 
 
 def kit(d: date, notifier=None, base: Path | None = None) -> str:

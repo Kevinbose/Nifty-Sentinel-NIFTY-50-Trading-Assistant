@@ -38,7 +38,7 @@
 - [Architecture](#-architecture)
 - [Results (the honest part)](#-results-the-honest-part)
 - [How strategies are judged](#-how-strategies-are-judged)
-- [Reliability: lessons from the first live day](#-reliability-lessons-from-the-first-live-day)
+- [Reliability: lessons from the first live days](#-reliability-lessons-from-the-first-live-days)
 - [Dashboard](#-dashboard)
 - [Quick start](#-quick-start)
 - [Project structure](#-project-structure)
@@ -57,7 +57,7 @@
 | 🎲 **Fair luck test** | Deflated Sharpe now asks "could the best of 288 no-edge trials look this good?", with every trial ever run in a ledger |
 | 📒 **Two books** | The **trader's book** follows his taps (Took / Skipped / Exited). The **system's paper book** follows the tested list, one trade at a time, whatever he taps. Both are compared every evening |
 | 📨 **More cards, capped by trades taken** | Telegram gets every model pick, labelled honestly by where it sits in the day. The daily limit is **8 trades taken**: skipped or untapped cards don't count |
-| 🛠 **Hardened live ops** | Late-start backfill, silent restart replay, Windows file-lock-safe heartbeat, stuck-feed kill switch, race-free job state. All six came from bugs found on the first live day |
+| 🛠 **Hardened live ops** | Late-start backfill, silent restart replay, Windows file-lock-safe heartbeat, stuck-feed kill switch, race-free job state, fresh global closes each morning, duplicate-candle guard. All came from bugs found in the first live days |
 
 ---
 
@@ -365,10 +365,11 @@ flowchart TD
 
 ---
 
-## 🛡 Reliability: lessons from the first live day
+## 🛡 Reliability: lessons from the first live days
 
-The first live day (9 Dec 2026) started late, lost internet for 9 minutes, and ran until close. Six problems showed up,
-and each now has a fix and a test.
+The first live day (9 Dec 2026) started late, lost internet for 9 minutes, and ran until close. A check on 10 Dec of
+why nearly every card was a BUY then compared each live input with the offline pipeline. Nine problems showed up, and each
+now has a fix and a test. (The BUY-heavy days themselves were the model's real view: it picks one side for most days.)
 
 | Problem seen live | Fix |
 |---|---|
@@ -378,6 +379,9 @@ and each now has a fix and a test.
 | Feed hung after 15:31, so the EOD report was hours late | The WebSocket runs in its own thread; the daemon stops a feed still alive 10 minutes after the close |
 | Duplicate end-of-day message | Job state re-reads the file before writing, so an old copy can't overwrite newer statuses |
 | Weekly retrain could overwrite the GO status | The older model writes its own gate file; only the earning study writes the live one |
+| Live global inputs were stale or half-day (Brent −1.7% used for a +0.95% day; Friday's Nikkei on Monday) | The 08:15 job re-downloads final global closes before the kit; bars still trading are never saved; the kit names the close dates it used |
+| A late tick re-emitted a closed 5-min candle (8 copies in the day's table) | Ticks for a closed candle are ignored, and the session drops repeated candles |
+| Held picks were invisible | Journaled, followed on paper, shown on the dashboard and EOD report, and sent as a "⏸ Held, not a signal" note |
 
 ---
 
